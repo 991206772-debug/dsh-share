@@ -23,6 +23,7 @@
  * the LAN interfaces that serves one frozen snapshot under an unguessable token.
  * The file download stays the answer when the reader is not on this network.
  */
+import { readFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { homedir, networkInterfaces } from 'node:os'
@@ -33,9 +34,6 @@ const ROUTE_PREFIX = '/dsh-share'
 const MAX_PROMPTS = 24
 const PROMPT_CHARS = 700
 const CONCLUSION_CHARS = 2600
-const MAX_TIMELINE = 40
-const MAX_FILES = 40
-const MAX_ERRORS = 12
 /** One transcript message, and the whole transcript, stay readable to render. */
 const MAX_MESSAGE_CHARS = 40000
 const MAX_TRANSCRIPT_CHARS = 300000
@@ -82,9 +80,213 @@ const FILE_TOOL_OPS = {
 }
 
 /** Every spelling a file tool has used for "the path I am about to touch". */
-const PATH_KEYS = ['file_path', 'filePath', 'path', 'target_file', 'notebook_path', 'absolute_path']
+const PATH_KEYS = ['file_path', 'filePath', 'path', 'Path', 'target_file', 'notebook_path', 'absolute_path', 'AbsolutePath']
 
 const TODO_TOOL = 'todo_write'
+
+const SKILL_TOOL_RE = /^(?:skill|use_skill|load_skill|read_skill|invoke_skill|run_skill)$/i
+const SKILL_PREFIX_RE = /^skill[_:\-.]/i
+const SKILL_FILE_RE = /(?:^|[\\/])skills[\\/](?:[^\\/]+[\\/])*([^\\/]+)[\\/]SKILL\.md$/i
+const MCP_DOUBLE_RE = /^mcp__([a-z0-9_.-]+?)__(.+)$/i
+const MCP_SINGLE_RE = /^mcp_([a-z0-9.-]+?)_(.+)$/i
+const MCP_COLON_RE = /^([a-z0-9_.-]{2,}):([a-z0-9_.-]+)$/i
+const NON_MCP_SCHEMES = /^(?:https?|ftp|file|mailto|data|javascript|about|urn)$/i
+const AGENT_TOOL_RE = /^(?:agent|subagent|task|spawn_agent|spawn_teammate|delegate_task|invoke_subagent|send_message|manage_subagents|list_agents|list_subagent_models|wait_agent|interrupt_agent|swarm|team_.*|delegation_.*)$/i
+const COMMAND_TOOL_RE = /^(?:bash|shell|exec|exec_command|run_command|command|terminal|powershell|pwsh|cmd|execute_command)$/i
+
+function cleanSummaryText(value, max = 120) {
+  const raw = String(value ?? '').replace(/\s+/g, ' ').trim()
+  if (!raw) return ''
+  // Drop the whole argument rather than guessing where a quoted credential ends.
+  if (/(?:authorization|cookie|password|passwd|access[_-]?key|api[_-]?key|token|secret)["']?\s*(?:[:=]|\s)|\bbearer\s+|:\/\/[^\s/]+:[^\s/]+@/i.test(raw)) return '•••'
+  return truncate(collapsePathsInText(raw), max)
+}
+
+/**
+ * Classify one tool call into one of 5 capability categories:
+ * skill, mcp, agent, command, builtin.
+ * Never retains raw tool outputs; all paths/commands/params are redacted.
+ */
+function classifyToolCall(name, args) {
+  const rawName = String(name ?? 'unknown')
+  const safeArgs = args && typeof args === 'object' ? args : {}
+  const targetPath = pathOf(safeArgs)
+
+  // 1. Skill
+  if (SKILL_TOOL_RE.test(rawName) || SKILL_PREFIX_RE.test(rawName)) {
+    const skillName = cleanSummaryText(
+      safeArgs.skill ?? safeArgs.skill_name ?? safeArgs.skillName ?? safeArgs.name ?? '',
+    )
+    const detail = targetPath
+      ? collapsePath(targetPath)
+      : cleanSummaryText(safeArgs.section ?? safeArgs.query ?? safeArgs.topic ?? safeArgs.description ?? '')
+    return {
+      category: 'skill',
+      displayName: skillName || rawName,
+      server: '',
+      detail,
+    }
+  }
+  const isReadTool = FILE_TOOL_OPS[rawName] === 'read' || /^(?:read|read_file|view_file|cat|open_file)$/i.test(rawName)
+  if (isReadTool && targetPath) {
+    const skillMatch = SKILL_FILE_RE.exec(targetPath)
+    if (skillMatch) {
+      return {
+        category: 'skill',
+        displayName: cleanSummaryText(skillMatch[1]),
+        server: '',
+        detail: collapsePath(targetPath),
+      }
+    }
+  }
+
+  // 2. MCP
+  let mcpServer = ''
+  let mcpTool = ''
+  const isKnownNonMcp = Boolean(FILE_TOOL_OPS[rawName]) || COMMAND_TOOL_RE.test(rawName) || AGENT_TOOL_RE.test(rawName)
+  let match = MCP_DOUBLE_RE.exec(rawName)
+  if (match) {
+    mcpServer = match[1]
+    mcpTool = match[2]
+  } else if ((match = MCP_SINGLE_RE.exec(rawName))) {
+    mcpServer = match[1]
+    mcpTool = match[2]
+  } else if ((match = MCP_COLON_RE.exec(rawName)) && !NON_MCP_SCHEMES.test(match[1])) {
+    mcpServer = match[1]
+    mcpTool = match[2]
+  } else if (!isKnownNonMcp) {
+    const argSrv = cleanSummaryText(safeArgs.mcpServer ?? safeArgs.ServerName ?? safeArgs.serverName ?? safeArgs.server ?? '')
+    if (argSrv) {
+      mcpServer = argSrv
+      mcpTool = cleanSummaryText(safeArgs.ToolName ?? safeArgs.toolName ?? safeArgs.tool ?? '') || rawName
+    }
+  }
+  if (mcpServer) {
+    const mcpArgs = safeArgs.Arguments && typeof safeArgs.Arguments === 'object' ? safeArgs.Arguments : safeArgs
+    const mcpPath = pathOf(mcpArgs) || targetPath
+    const mcpDetail = mcpPath
+      ? collapsePath(mcpPath)
+      : cleanSummaryText(
+        mcpArgs.query ??
+          mcpArgs.Query ??
+          mcpArgs.sql ??
+          mcpArgs.url ??
+          mcpArgs.Url ??
+          mcpArgs.title ??
+          mcpArgs.Title ??
+          mcpArgs.task ??
+          mcpArgs.Task ??
+          mcpArgs.action ??
+          mcpArgs.Uri ??
+          mcpArgs.uri ??
+          mcpArgs.toolSummary ??
+          safeArgs.toolSummary ??
+          '',
+      )
+    return {
+      category: 'mcp',
+      displayName: mcpTool || rawName,
+      server: mcpServer,
+      detail: mcpDetail,
+    }
+  }
+
+  // Agentrix can run a shell via delegation_execute. It is one call, not two.
+  if (rawName === 'delegation_execute' && COMMAND_TOOL_RE.test(safeArgs.tool)) {
+    const command = classifyToolCall(safeArgs.tool, parseArgs(safeArgs.arguments))
+    return { ...command, displayName: `${rawName} / ${command.displayName}` }
+  }
+
+  // 3. Agent / Subagent collaboration
+  if (AGENT_TOOL_RE.test(rawName)) {
+    const role = cleanSummaryText(
+      safeArgs.role ??
+        safeArgs.Role ??
+        safeArgs.subagent_type ??
+        safeArgs.agent ??
+        safeArgs.TypeName ??
+        safeArgs.typeName ??
+        safeArgs.Recipient ??
+        safeArgs.recipient ??
+        safeArgs.name ??
+        safeArgs.Name ??
+        '',
+      60,
+    )
+    const taskHint = cleanSummaryText(
+      safeArgs.title ??
+        safeArgs.Title ??
+        safeArgs.description ??
+        safeArgs.Description ??
+        safeArgs.goal ??
+        safeArgs.operation ??
+        safeArgs.mode ??
+        safeArgs.verdict ??
+        safeArgs.toolSummary ??
+        safeArgs.action ??
+        safeArgs.task ??
+        safeArgs.Task ??
+        safeArgs.Prompt ??
+        safeArgs.prompt ??
+        safeArgs.Message ??
+        safeArgs.message ??
+        '',
+      90,
+    )
+    const detail = role && taskHint && role !== taskHint
+      ? truncate(`${role} · ${taskHint}`, 120)
+      : (role || taskHint)
+    return {
+      category: 'agent',
+      displayName: rawName,
+      server: '',
+      detail,
+    }
+  }
+
+  // 4. Command / Shell execution
+  if (COMMAND_TOOL_RE.test(rawName)) {
+    const cmdDetail = cleanSummaryText(
+      safeArgs.command ?? safeArgs.cmd ?? safeArgs.CommandLine ?? safeArgs.script ?? safeArgs.toolSummary ?? '',
+      120,
+    )
+    return {
+      category: 'command',
+      displayName: rawName,
+      server: '',
+      detail: cmdDetail,
+    }
+  }
+
+  // 5. Builtin (files, search, web, todos, others)
+  let builtinDetail = ''
+  if (rawName === TODO_TOOL) {
+    const list = Array.isArray(safeArgs.todos) ? safeArgs.todos : []
+    builtinDetail = list.length ? `${list.length} items` : ''
+  } else if (targetPath) {
+    builtinDetail = collapsePath(targetPath)
+  } else {
+    builtinDetail = cleanSummaryText(
+      safeArgs.pattern ??
+        safeArgs.Pattern ??
+        safeArgs.query ??
+        safeArgs.Query ??
+        safeArgs.url ??
+        safeArgs.Url ??
+        safeArgs.toolSummary ??
+        safeArgs.title ??
+        safeArgs.action ??
+        '',
+      120,
+    )
+  }
+  return {
+    category: 'builtin',
+    displayName: rawName,
+    server: '',
+    detail: builtinDetail,
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Markdown
@@ -352,140 +554,6 @@ function parseMarkdown(text) {
   return blocks
 }
 
-/** Inline tokens → HTML. Everything non-markup is escaped here. */
-function inlineToHtml(tokens) {
-  return (tokens ?? [])
-    .map((token) => {
-      switch (token.type) {
-        case 'strong':
-          return `<strong>${escapeHtml(token.value)}</strong>`
-        case 'em':
-          return `<em>${escapeHtml(token.value)}</em>`
-        case 'code':
-          return `<code>${escapeHtml(token.value)}</code>`
-        case 'link': {
-          // Only http(s) is turned into a link: a session log can contain any
-          // scheme, and `javascript:` in a shared page is not a message.
-          if (!/^https?:\/\//i.test(token.href ?? '')) return escapeHtml(token.value)
-          return `<a href="${escapeHtml(token.href)}" rel="noreferrer noopener" target="_blank">${escapeHtml(token.value)}</a>`
-        }
-        default:
-          return escapeHtml(token.value)
-      }
-    })
-    .join('')
-}
-
-/** Render a dedicated Mermaid chart block container. */
-function renderMermaidBlock(block, labels) {
-  const l = labels || LABELS.zh
-  const isEn = l === LABELS.en
-  const codeLabel = l.mermaidCode || (isEn ? 'View source' : '查看源码')
-  const chartLabel = l.mermaidChart || (isEn ? 'View chart' : '查看图表')
-  const zoomLabel = l.mermaidZoom || (isEn ? 'Zoom' : '放大')
-  const downloadLabel = l.mermaidDownload || (isEn ? 'Download image' : '下载图片')
-  return [
-    '<div class="mermaid-block" data-view="chart" data-rendered="false">',
-    '  <div class="mermaid-toolbar">',
-    '    <span class="mermaid-tag">Mermaid</span>',
-    '    <div class="mermaid-actions">',
-    `      <button type="button" class="mermaid-btn mermaid-zoom-btn" style="display:none;" title="${escapeHtml(zoomLabel)}">${escapeHtml(zoomLabel)}</button>`,
-    `      <button type="button" class="mermaid-btn mermaid-download-btn" style="display:none;" title="${escapeHtml(downloadLabel)}">${escapeHtml(downloadLabel)}</button>`,
-    `      <button type="button" class="mermaid-btn mermaid-toggle-btn" style="display:none;" data-label-code="${escapeHtml(codeLabel)}" data-label-chart="${escapeHtml(chartLabel)}" title="${escapeHtml(codeLabel)}">`,
-    `        <span class="mermaid-btn-text">${escapeHtml(codeLabel)}</span>`,
-    '      </button>',
-    '    </div>',
-    '  </div>',
-    '  <div class="mermaid-chart" style="display:none;"></div>',
-    `  <pre class="mermaid-code"><code class="lang-mermaid">${escapeHtml(block.value)}</code></pre>`,
-    '</div>',
-  ].join('\n')
-}
-
-/** Block tokens → HTML. */
-function blocksToHtml(blocks, labels) {
-  const parts = []
-  for (const block of blocks ?? []) {
-    switch (block.type) {
-      case 'h':
-        parts.push(`<h${block.level + 1}>${inlineToHtml(block.inline)}</h${block.level + 1}>`)
-        break
-      case 'code': {
-        const isMermaid = Boolean(block.isMermaid || isMermaidCode(block.lang, block.value))
-        if (isMermaid) {
-          parts.push(renderMermaidBlock(block, labels))
-        } else {
-          parts.push(
-            `<pre><code${block.lang ? ` class="lang-${escapeHtml(block.lang)}"` : ''}>${escapeHtml(block.value)}</code></pre>`,
-          )
-        }
-        break
-      }
-      case 'quote':
-        parts.push(`<blockquote>${inlineToHtml(block.inline)}</blockquote>`)
-        break
-      case 'hr':
-        parts.push('<hr>')
-        break
-      case 'ul':
-        parts.push(`<ul>${block.items.map((item) => `<li>${inlineToHtml(item)}</li>`).join('')}</ul>`)
-        break
-      case 'ol':
-        parts.push(`<ol>${block.items.map((item) => `<li>${inlineToHtml(item)}</li>`).join('')}</ol>`)
-        break
-      case 'table':
-        parts.push(
-          `<div class="tw"><table><thead><tr>${block.head
-            .map((cell) => `<th>${inlineToHtml(cell)}</th>`)
-            .join('')}</tr></thead><tbody>${block.rows
-            .map((row) => `<tr>${row.map((cell) => `<td>${inlineToHtml(cell)}</td>`).join('')}</tr>`)
-            .join('')}</tbody></table></div>`,
-        )
-        break
-      default:
-        parts.push(`<p>${inlineToHtml(block.inline)}</p>`)
-        break
-    }
-  }
-  return parts.join('\n')
-}
-
-/**
- * A one-line preview of a folded message.
- *
- * The first line of a relayed message is its envelope — "Team message from
- * legal-audit:" or "Background subagent … finished" — which says who sent it and
- * nothing about what it says. Skipping those lines is the difference between a
- * folded row that invites a click and one that reads as pure noise.
- */
-const ENVELOPE = /^(Team message from .+?:|Background subagent \S+ finished.*|Its closing message:|【.*】$)/i
-
-function previewText(blocks) {
-  const lines = blocksToText(blocks).split('\n').map((line) => line.trim()).filter(Boolean)
-  for (const line of lines) {
-    const bare = line.replace(/<[^>]+>/g, '').trim()
-    if (!bare || ENVELOPE.test(bare)) continue
-    return bare
-  }
-  return lines[0] ?? ''
-}
-
-/** Block tokens → plain text, for a one-line preview of a folded message. */
-function blocksToText(blocks) {
-  const parts = []
-  for (const block of blocks ?? []) {
-    if (block.type === 'code') parts.push(block.value)
-    else if (block.type === 'table') {
-      for (const row of block.rows ?? []) parts.push(row.map((cells) => cells.map((t) => t.value).join('')).join(' '))
-    } else if (block.items) {
-      for (const item of block.items) parts.push(item.map((token) => token.value ?? '').join(''))
-    } else if (block.inline) {
-      parts.push(block.inline.map((token) => token.value ?? '').join(''))
-    }
-  }
-  return parts.join('\n').trim()
-}
-
 // ---------------------------------------------------------------------------
 // Privacy: paths a reader must not receive
 //
@@ -654,12 +722,41 @@ function stripPathMentions(text) {
     // File/folder mentions: `@A:\…`, `@/home/…`, `@~/…` — any token containing a
     // separator, which prose almost never does.
     .replace(/(^|\s)@\S*[\\/]\S*/g, '$1')
+    // Bare `@file.ext` mentions (when already collapsed to basename).
+    .replace(/(^|\s)@[^\s\\/]+\.[a-z0-9]{1,8}(?=\s|$)/gi, '$1')
     // Absolute paths that were written without the leading `@`.
     .replace(/(^|\s)[A-Za-z]:[\\/]\S*/g, '$1')
     .replace(/(^|\s)\/(?:home|Users|tmp|var|etc|opt)\/\S*/g, '$1')
     .replace(/(^|\s)~\S*[\\/]\S*/g, '$1')
     .replace(/\s+/g, ' ')
     .trim()
+}
+
+/**
+ * Extract the bare filename stem from the first `@`-mentioned path so a prompt
+ * like `@…/docs/示例需求文档.md 开发这个需求` does not collapse to
+ * a meaningless headline ("开发这个需求"). Directory segments and account names
+ * are never kept — only the sanitized file stem.
+ */
+function extractMentionStem(text) {
+  const match = /(?:^|\s)@([^\s]+)/.exec(String(text ?? ''))
+  if (!match) return ''
+  const raw = match[1].replace(/[\\]+/g, '/').replace(/\/+$/, '')
+  const base = raw.split('/').pop() ?? ''
+  if (!base || base === '~' || base === '…' || base === '...') return ''
+  return base.replace(/\.(?:md|markdown|txt|docx?|pdf|xlsx?|pptx?|json|ya?ml|js|ts|tsx|jsx|java|py|html|css|sql)$/i, '').trim()
+}
+
+/** Build a clean, informative headline from the first human prompt. */
+function topicFromPrompt(text) {
+  const line = firstLine(text)
+  const stripped = stripPathMentions(line)
+  const stem = extractMentionStem(line)
+  const generic = /^(?:开发|实现|看看|看下|分析|评审|审查|修改|优化|处理|总结|整理|检查|修复|做一下|帮我(?:看|改|做|分析|开发|整理|实现))?(?:这个|这份|该|此)?(?:需求|文档|文件|页面|问题|功能|代码)?[。！!？?]*$/
+  if (stem && (!stripped || stripped.length < 12 || generic.test(stripped))) {
+    return stripped && stripped !== stem ? `${stem} · ${stripped}` : stem
+  }
+  return stripped || stem || line
 }
 
 // ---------------------------------------------------------------------------
@@ -754,36 +851,44 @@ function escapeHtml(value) {
 const LABELS = {
   zh: {
     docTitle: '对话分享',
-    summary: '这次对话共 {turns} 轮，你提出了 {prompts} 条要求，调用了 {tools} 次工具、涉及 {files} 个文件，前后约 {duration}。',
+    sessionNotFound: '找不到这条对话，请确认它是否还在历史记录中。',
+    sessionNotLoaded: '请先在 DSH 中打开这条对话，再重试。',
+    sessionReadFailed: '无法读取这条对话的本机记录，请稍后重试。',
+    summary: '共 {turns} 轮 · {prompts} 次核心提问（{range}），写入 {writeFiles} 个文件。',
+    summaryCompact: '共 {turns} 轮 · {prompts} 次核心提问（{range}）。',
     generated: '生成时间',
     session: '会话',
-    duration: '耗时',
-    turns: '轮次',
-    userMessages: '用户消息',
-    assistantMessages: '助手消息',
+    duration: '整体跨度',
+    activeDuration: '执行用时',
+    idleDuration: '轮间间隔',
+    timeWindow: '起止时间段',
+    crossDay: '跨午夜分段协作',
+    sameDay: '当日协作时段',
+    userMessages: '核心提问',
+    assistantMessages: '助手回复',
     toolCalls: '工具调用',
-    tokens: '累计 Tokens',
-    overview: '概览',
-    overviewHint: '这次对话的体量',
-    prompts: '对话主线',
-    promptsHint: '你在这次对话里提出的要求',
-    transcript: '完整对话',
-    transcriptHint: '按时间顺序的全部消息，未经删减',
-    role: { human: '你', assistant: '助手', teammate: '队友', notice: '子代理完成', context: '系统上下文' },
+    transcript: '对话回放',
+    role: { human: '提问者', assistant: '助手', teammate: '队友', notice: '子代理完成', context: '系统上下文' },
     truncated: '已截断',
-    conclusion: '结论',
-    conclusionHint: '最后一条回答的正文',
-    todos: '待办',
-    todosHint: '对话过程中维护的清单',
-    tools: '工具使用',
-    files: '涉及文件',
-    timeline: '时间线',
-    errors: '异常',
-    empty: '这次对话还没有内容',
-    footer: '只读快照 · 由 DSH「分享会话」生成，不包含系统提示与思考过程',
-    noTodos: '这次对话没有维护待办清单',
-    noFiles: '这次对话没有改动文件',
-    noErrors: '没有工具调用失败',
+    autoPrefix: '自主续跑',
+    transcriptDroppedNote: '受单文件导出体积上限保护，末尾已省略 {count} 条记录；以上为本次导出的完整范围。',
+    capSkill: '技能',
+    capAgent: '子代理与协作',
+    capCommand: '命令',
+    capBuiltin: '内置工具',
+    capFailed: '失败',
+    capTotalCalls: '总调用',
+    capTimeCol: '时刻',
+    capTurnCol: '轮次',
+    capTypeCol: '分类',
+    capNameCol: '能力 / 工具',
+    capDetailCol: '脱敏摘要',
+    capDurCol: '耗时',
+    capStatusCol: '状态',
+    capOk: '成功',
+    capPending: '未收到结果',
+    capErr: '失败',
+    footer: '只读快照 · 由 DSH「分享会话」生成',
     ops: { read: '读取', write: '写入', search: '检索' },
     status: { pending: '待办', in_progress: '进行中', completed: '已完成', cancelled: '已取消' },
     reason: {
@@ -797,50 +902,47 @@ const LABELS = {
     },
     seconds: '秒',
     minutes: '分',
-    hours: '时',
-    mermaidChart: '查看图表',
-    mermaidCode: '查看源码',
-    mermaidError: '图表渲染异常，已显示原始代码',
-    mermaidZoom: '放大',
-    mermaidDownload: '下载图片',
-    mermaidZoomIn: '放大',
-    mermaidZoomOut: '缩小',
-    mermaidZoomReset: '自适应',
-    mermaidZoomActual: '1:1 原图',
-    mermaidClose: '关闭',
   },
   en: {
     docTitle: 'Conversation share',
-    summary: '{turns} turn(s), {prompts} request(s), {tools} tool call(s) across {files} file(s) — about {duration} of work.',
+    sessionNotFound: 'This conversation was not found in your history.',
+    sessionNotLoaded: 'Open this conversation in DSH first, then retry.',
+    sessionReadFailed: 'Could not read this conversation from local history. Please try again later.',
+    summary: '{turns} turn(s) · {prompts} prompt(s) ({range}) · {writeFiles} file(s) written.',
+    summaryCompact: '{turns} turn(s) · {prompts} prompt(s) ({range}).',
     generated: 'Generated',
     session: 'Session',
-    duration: 'Duration',
-    turns: 'Turns',
-    userMessages: 'User messages',
+    duration: 'Total span',
+    activeDuration: 'Execution time',
+    idleDuration: 'Idle gaps',
+    timeWindow: 'Time window',
+    crossDay: 'Overnight session',
+    sameDay: 'Same-day window',
+    userMessages: 'Prompts',
     assistantMessages: 'Replies',
     toolCalls: 'Tool calls',
-    tokens: 'Tokens total',
-    overview: 'Overview',
-    overviewHint: 'How much this conversation contains',
-    prompts: 'Thread',
-    promptsHint: 'What you asked for, in order',
-    transcript: 'Full conversation',
-    transcriptHint: 'Every message in order, nothing removed',
-    role: { human: 'You', assistant: 'Assistant', teammate: 'Teammate', notice: 'Subagent done', context: 'System context' },
+    transcript: 'Conversation replay',
+    role: { human: 'Prompt', assistant: 'Assistant', teammate: 'Teammate', notice: 'Subagent done', context: 'System context' },
     truncated: 'truncated',
-    conclusion: 'Conclusion',
-    conclusionHint: 'The body of the last reply',
-    todos: 'Open items',
-    todosHint: 'The checklist maintained during the conversation',
-    tools: 'Tools',
-    files: 'Files',
-    timeline: 'Timeline',
-    errors: 'Failures',
-    empty: 'This conversation has no content yet',
-    footer: 'Read-only snapshot · generated by DSH conversation share; no system prompt and no reasoning',
-    noTodos: 'No checklist was maintained in this conversation',
-    noFiles: 'No file was touched in this conversation',
-    noErrors: 'No tool call failed',
+    autoPrefix: 'Autonomous continuation',
+    transcriptDroppedNote: '{count} trailing message(s) were omitted to stay within the single-file export budget.',
+    capSkill: 'Skills',
+    capAgent: 'Collaboration',
+    capCommand: 'Commands',
+    capBuiltin: 'Built-in',
+    capFailed: 'Failed',
+    capTotalCalls: 'Total calls',
+    capTimeCol: 'Time',
+    capTurnCol: 'Turn',
+    capTypeCol: 'Type',
+    capNameCol: 'Capability / Tool',
+    capDetailCol: 'Redacted summary',
+    capDurCol: 'Duration',
+    capStatusCol: 'Status',
+    capOk: 'OK',
+    capPending: 'No result',
+    capErr: 'Error',
+    footer: 'Read-only snapshot · generated by DSH conversation share',
     ops: { read: 'read', write: 'write', search: 'search' },
     status: { pending: 'pending', in_progress: 'in progress', completed: 'done', cancelled: 'cancelled' },
     reason: {
@@ -854,17 +956,6 @@ const LABELS = {
     },
     seconds: 's',
     minutes: 'm',
-    hours: 'h',
-    mermaidChart: 'View chart',
-    mermaidCode: 'View source',
-    mermaidError: 'Diagram render error, original source shown',
-    mermaidZoom: 'Zoom',
-    mermaidDownload: 'Download image',
-    mermaidZoomIn: 'Zoom in',
-    mermaidZoomOut: 'Zoom out',
-    mermaidZoomReset: 'Fit to screen',
-    mermaidZoomActual: '1:1 Actual size',
-    mermaidClose: 'Close',
   },
 }
 
@@ -873,6 +964,27 @@ function labelsFor(lang) {
 }
 
 // ---------------------------------------------------------------------------
+// Only a fixed category may leave the Host when there is no public reason.
+const errorKinds = {
+  timeout: [/timed? ?out|timeout|超时/i, '超时', 'Timed out'],
+  access: [/access denied|permission denied|权限不足|无权限/i, '权限不足', 'Access denied'],
+  field: [/unknown column|invalid column name|ORA-00904|列名无效|字段不存在|不存在的字段/i, '字段不存在', 'Unknown column'],
+  table: [/no such table|table .*doesn.t exist|ORA-00942|表或视图不存在/i, '未找到表或视图', 'Table or view not found'],
+  match: [/target_not_found|old_string.*not found|未找到匹配|not found in file|无法定位.*替换|未找到要替换/i, '未匹配到编辑目标', 'Edit target not found'],
+  file: [/no such file or directory|ENOENT|FS_NOT_FOUND|文件不存在|找不到.*文件/i, '路径不存在', 'Path not found'],
+  multiple: [/strict mode violation|匹配到多个元素/i, '元素匹配不唯一', 'Multiple elements matched'],
+  element: [/element not found|未找到.*元素|no element matches/i, '未找到页面元素', 'Element not found'],
+  syntax: [/sql syntax|syntax error|语法错误/i, '语法错误', 'Syntax error'],
+  connection: [/connection refused|ECONNREFUSED|拒绝连接/i, '连接被拒绝', 'Connection refused'],
+}
+function classifyError(content) {
+  const text = textOf(content).slice(0, 4000)
+  return Object.keys(errorKinds).find(k => errorKinds[k][0].test(text))
+}
+function errorLabel(kind, labels) {
+  return errorKinds[kind]?.[labels === LABELS.en ? 2 : 1] || ''
+}
+
 // The analysis: one deterministic pass over the session log
 // ---------------------------------------------------------------------------
 
@@ -898,10 +1010,15 @@ function analyze(session) {
   const createdAt = Number(header.createdAt) || Number(events[0]?.time) || Date.now()
 
   let endedAt = createdAt
+  let humanMessages = 0
   let userMessages = 0
   let assistantMessages = 0
-  let inputTokens = 0
-  let outputTokens = 0
+  const usageTotals = () => ({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, totalTokens: 0 })
+  const tokens = usageTotals()
+  const byTurn = new Map()
+  const failedByArgs = new Map()
+  let lastReplyTurn
+  let todoSeq = 0
   let lastReply = ''
   let topic = ''
 
@@ -910,7 +1027,17 @@ function analyze(session) {
   const errors = []
   const tools = new Map()
   const files = new Map()
-  const callNames = new Map()
+  const callRecordsById = new Map()
+  const allCalls = []
+  let callSeq = 0
+  let totalCapDurationMs = 0
+  let totalCapErrors = 0
+  const capCounts = { skill: 0, mcp: 0, agent: 0, command: 0, builtin: 0 }
+  const skillAgg = new Map()
+  const mcpAgg = new Map()
+  const agentAgg = new Map()
+  const commandAgg = new Map()
+  const builtinAgg = new Map()
   let todos = []
   /**
    * Every message in the log, in order, with its role. This is the conversation
@@ -919,12 +1046,16 @@ function analyze(session) {
    */
   const transcript = []
   let transcriptChars = 0
+  let transcriptDropped = 0
 
   const appendToTranscript = (role, text, time, meta) => {
     const body = collapsePathsInText(text).trim()
     if (!body) return
     const remaining = MAX_TRANSCRIPT_CHARS - transcriptChars
-    if (remaining <= 0) return
+    if (remaining <= 0) {
+      transcriptDropped += 1
+      return
+    }
     const kept = body.length > Math.min(remaining, MAX_MESSAGE_CHARS)
       ? body.slice(0, Math.min(remaining, MAX_MESSAGE_CHARS))
       : body
@@ -944,19 +1075,25 @@ function analyze(session) {
     const time = Number(event?.time) || 0
     if (time > endedAt) endedAt = time
 
+    const turnId = Number(event?.data?.turn) || turns.at(-1)?.turn
+    const turn = byTurn.get(turnId)
     switch (event?.type) {
       case 'turn/start': {
-        turns.push({
+        const entry = {
           turn: Number(event.data?.turn) || turns.length + 1,
           startedAt: time,
           endedAt: 0,
           reason: '',
           prompt: '',
-        })
+          toolCalls: 0, mcp: 0, errors: 0, successfulWrites: 0,
+          ...usageTotals(),
+        }
+        turns.push(entry)
+        byTurn.set(entry.turn, entry)
         break
       }
       case 'turn/end': {
-        const current = turns[turns.length - 1]
+        const current = turn
         if (current) {
           current.endedAt = time
           current.reason = String(event.data?.reason?.kind ?? '')
@@ -969,81 +1106,213 @@ function analyze(session) {
         // Every kind is kept; only a human turn feeds the thread and the title,
         // because those answer "what did the person ask for".
         if (role === 'human') {
+          humanMessages += 1
           userMessages += 1
           if (text && prompts.length < MAX_PROMPTS) {
-            prompts.push({ text: truncate(text, PROMPT_CHARS), time })
+            prompts.push({
+              text: truncate(text, PROMPT_CHARS),
+              time,
+              turn: turnId,
+            })
           }
-          const current = turns[turns.length - 1]
+          const current = turn
           if (text && current && !current.prompt) current.prompt = truncate(firstLine(text), 140)
         } else {
           userMessages += 1
         }
         appendToTranscript(role, text, time, {
+          turn: turnId,
           source: String(event.data?.source?.kind ?? ''),
         })
         break
       }
       case 'assistant/message': {
-        assistantMessages += 1
-        const text = collapsePathsInText(textOf(event.data?.message?.content))
-        if (text) lastReply = text
+        const text = collapsePathsInText(textOf(event.data?.message?.content)).trim()
+        if (text) {
+          assistantMessages += 1
+          lastReply = text
+          lastReplyTurn = turnId
+        }
         appendToTranscript('assistant', text, time, {
-          turn: Number(event.data?.turn) || undefined,
+          turn: turnId,
           step: Number(event.data?.step) || undefined,
         })
         const usage = event.data?.usage
         if (usage) {
-          inputTokens += Number(usage.inputTokens) || 0
-          outputTokens += Number(usage.outputTokens) || 0
+          const input = Number(usage.inputTokens) || 0
+          const output = Number(usage.outputTokens) || 0
+          const cached = Number(usage.cacheReadTokens) || 0
+          const total = Number(usage.totalTokens ?? (input + output + cached)) || 0
+          for (const dest of turn ? [tokens, turn] : [tokens]) {
+            dest.inputTokens += input
+            dest.outputTokens += output
+            dest.cacheReadTokens += cached
+            dest.totalTokens += total
+          }
         }
         break
       }
       case 'tool/call': {
         const name = String(event.data?.name ?? 'unknown')
         const callId = String(event.data?.callId ?? '')
-        if (callId) callNames.set(callId, name)
         const record = tools.get(name) ?? { name, count: 0, errors: 0 }
         record.count += 1
         tools.set(name, record)
 
         const args = parseArgs(event.data?.arguments)
-        const op = FILE_TOOL_OPS[name]
+        const classified = classifyToolCall(name, args)
+        const currentTurn = turnId
+        if (turn) {
+          turn.toolCalls += 1
+          if (classified.category === 'mcp') turn.mcp += 1
+        }
+        capCounts[classified.category] += 1
+
+        let aggPrimary = null
+        let aggSecondary = null
+        if (classified.category === 'skill') {
+          let entry = skillAgg.get(classified.displayName)
+          if (!entry) {
+            entry = { name: classified.displayName, count: 0, errors: 0, durationMs: 0, turnsSet: new Set() }
+            skillAgg.set(classified.displayName, entry)
+          }
+          entry.count += 1
+          if (currentTurn !== undefined) entry.turnsSet.add(currentTurn)
+          aggPrimary = entry
+        } else if (classified.category === 'mcp') {
+          let srv = mcpAgg.get(classified.server)
+          if (!srv) {
+            srv = { server: classified.server, count: 0, errors: 0, pending: 0, durationMs: 0, toolsMap: new Map() }
+            mcpAgg.set(classified.server, srv)
+          }
+          srv.count += 1
+          srv.pending += 1
+          const toolKey = classified.displayName
+          let tEntry = srv.toolsMap.get(toolKey)
+          if (!tEntry) {
+            tEntry = { name: classified.displayName, rawName: name, count: 0, errors: 0, durationMs: 0 }
+            srv.toolsMap.set(toolKey, tEntry)
+          }
+          tEntry.count += 1
+          aggPrimary = srv
+          aggSecondary = tEntry
+        } else {
+          const targetMap = classified.category === 'agent'
+            ? agentAgg
+            : (classified.category === 'command' ? commandAgg : builtinAgg)
+          let entry = targetMap.get(classified.displayName)
+          if (!entry) {
+            entry = { name: classified.displayName, count: 0, errors: 0, durationMs: 0 }
+            targetMap.set(classified.displayName, entry)
+          }
+          entry.count += 1
+          aggPrimary = entry
+        }
+
+        // Keep exact arguments private. A parallel call already in flight cannot
+        // be a retry of a failure that has not yet been reported.
+        const key = turn && JSON.stringify([currentTurn, name, event.data?.arguments])
+        const callRecord = {
+          _key: key,
+          _retryOf: failedByArgs.get(key),
+          _turn: turn,
+          seq: ++callSeq,
+          callId,
+          time,
+          turn: currentTurn,
+          category: classified.category,
+          name,
+          displayName: classified.displayName,
+          server: classified.server,
+          detail: classified.detail,
+          durationMs: 0,
+          status: 'pending',
+          errorCode: '',
+          errorReason: '',
+          _aggPrimary: aggPrimary,
+          _aggSecondary: aggSecondary,
+        }
+        allCalls.push(callRecord)
+        if (callId) callRecordsById.set(callId, callRecord)
+
+        const op = pick(FILE_TOOL_OPS, name)
         const target = pathOf(args)
-        if (op && target) {
-          const safePath = collapsePath(target)
-          const file = files.get(safePath) ?? { path: safePath, ops: new Set(), count: 0 }
+        if (op && target && classified.category !== 'skill') {
+          const windows = /^(?:[a-z]:|[\\/]{2})/i.test(target) || target.includes('\\')
+          const normalized = windows ? target.replace(/[\\/]+/g, '/').toLowerCase() : target
+          const file = files.get(normalized) ?? {
+            id: files.size + 1, path: collapsePath(target), ops: new Set(), count: 0,
+            reads: 0, searches: 0, writes: 0, failedWrites: 0, pendingWrites: 0,
+          }
           file.ops.add(op)
           file.count += 1
-          files.set(safePath, file)
+          if (op === 'write') file.pendingWrites += 1
+          if (op === 'read') file.reads += 1
+          if (op === 'search') file.searches += 1
+          files.set(normalized, file)
+          callRecord.fileId = file.id
+          callRecord.fileOp = op
+          callRecord._file = file
         }
-        if (name === TODO_TOOL) {
-          const list = Array.isArray(args?.todos) ? args.todos : []
-          const next = []
-          for (const item of list) {
-            if (!item || typeof item !== 'object') continue
-            const content = String(item.content ?? '').trim()
-            if (!content) continue
-            next.push({ content: truncate(content, 200), status: String(item.status ?? 'pending') })
-          }
-          if (next.length) todos = next
+        if (name === TODO_TOOL && Array.isArray(args?.todos)) {
+          callRecord._todos = args.todos.flatMap((item) => {
+            const content = cleanSummaryText(item?.content, 200)
+            if (!content) return []
+            const status = pick(LABELS.zh.status, item.status) ? item.status : 'pending'
+            return [{ content, status, turn: currentTurn }]
+          })
         }
         break
       }
       case 'tool/result': {
         const callId = String(event.data?.message?.toolCallId ?? '')
-        const name = callNames.get(callId)
-        if (event.data?.error) {
-          // An unknown call id means the `tool/call` is outside this window:
-          // count the failure where it belongs, never as a phantom tool row.
-          const record = name ? tools.get(name) : undefined
-          if (record) record.errors += 1
-          if (errors.length < MAX_ERRORS) {
-            errors.push({
-              name: name || 'unknown',
-              code: String(event.data.error.code ?? ''),
-              reason: truncate(collapsePathsInText(String(event.data.error.reason ?? event.data.error.name ?? '')), 240),
-            })
+        const callRecord = callId ? callRecordsById.get(callId) : undefined
+        // The log can contain replacement results for a previously settled call.
+        if (!callRecord || callRecord.status !== 'pending') break
+        const error = event.data?.error
+        const hasError = Boolean(error) || event.data?.message?.isError === true
+        const code = hasError ? cleanSummaryText(error?.code) : ''
+        const reason = hasError ? cleanSummaryText(error?.reason ?? error?.name, 240) : ''
+        if (hasError && !reason) callRecord.errorKind = classifyError(event.data?.message?.content)
+        if (callRecord.fileOp === 'write') {
+          const file = callRecord._file
+          file.pendingWrites -= 1
+          if (hasError) file.failedWrites += 1
+          else {
+            file.writes += 1
+            if (callRecord._turn) callRecord._turn.successfulWrites += 1
           }
+        }
+        if (!hasError && callRecord._todos && callRecord.seq > todoSeq) {
+          todoSeq = callRecord.seq
+          const previous = new Map(todos.map(item => [item.content, item]))
+          todos = callRecord._todos.map(item => {
+            const old = previous.get(item.content)
+            return old?.status === item.status ? old : item
+          })
+        }
+        if (hasError) {
+          if (callRecord._turn) callRecord._turn.errors += 1
+          if (callRecord._key) failedByArgs.set(callRecord._key, callRecord)
+          errors.push({ seq: callRecord.seq, name: callRecord.name, code, reason })
+        } else if (callRecord._retryOf && !callRecord._retryOf.retrySeq) {
+          callRecord._retryOf.retrySeq = callRecord.seq
+          if (failedByArgs.get(callRecord._key) === callRecord._retryOf) failedByArgs.delete(callRecord._key)
+        }
+        if (callRecord.category === 'mcp') callRecord._aggPrimary.pending -= 1
+        callRecord.status = hasError ? 'error' : 'ok'
+        const dur = time && callRecord.time && time >= callRecord.time ? time - callRecord.time : 0
+        callRecord.durationMs = dur
+        totalCapDurationMs += dur
+        if (callRecord._aggPrimary) callRecord._aggPrimary.durationMs += dur
+        if (callRecord._aggSecondary) callRecord._aggSecondary.durationMs += dur
+        if (hasError) {
+          callRecord.errorCode = code
+          callRecord.errorReason = reason
+          totalCapErrors += 1
+          tools.get(callRecord.name).errors += 1
+          if (callRecord._aggPrimary) callRecord._aggPrimary.errors += 1
+          if (callRecord._aggSecondary) callRecord._aggSecondary.errors += 1
         }
         break
       }
@@ -1052,21 +1321,128 @@ function analyze(session) {
     }
   }
 
-  // The topic is what the reader will scan first; the operator's own words are
-  // a better label than anything this plugin could invent.
+  // The topic is what the reader will scan first; keep the bare document stem
+  // when the prompt opens with `@path + generic verb` so the headline stays meaningful.
   if (prompts.length) {
-    const headline = stripPathMentions(firstLine(prompts[0].text))
-    topic = truncate(headline || firstLine(prompts[0].text), 80)
+    topic = truncate(topicFromPrompt(prompts[0].text), 80)
   } else {
     topic = displayPath(header.cwd ?? '')
   }
 
   const toolList = [...tools.values()].sort((left, right) => right.count - left.count)
   const toolCalls = toolList.reduce((sum, entry) => sum + entry.count, 0)
+
   const fileList = [...files.values()]
-    .sort((left, right) => right.count - left.count)
-    .slice(0, MAX_FILES)
-    .map((entry) => ({ path: entry.path, ops: [...entry.ops].sort(), count: entry.count }))
+    .map(file => ({ ...file, ops: [...file.ops].sort(), hasWrite: file.writes > 0 }))
+    .sort((a, b) => b.writes - a.writes || b.count - a.count)
+  const writeFileCount = fileList.filter(file => file.hasWrite).length
+  const successfulWrites = fileList.reduce((n, file) => n + file.writes, 0)
+
+  // Sort checklist items so open items (in_progress, pending) always appear first.
+  const todoRank = { in_progress: 0, pending: 1, completed: 2, cancelled: 3 }
+  const sortedTodos = [...todos].sort((left, right) => {
+    const lr = left.status in todoRank ? todoRank[left.status] : 1
+    const rr = right.status in todoRank ? todoRank[right.status] : 1
+    return lr - rr
+  })
+  const openTodos = sortedTodos.filter((item) => item.status === 'in_progress' || item.status === 'pending').length
+  const completedTodos = sortedTodos.filter((item) => item.status === 'completed').length
+
+  // Reconcile actual session time span, active turn intervals and idle gaps.
+  const spanStart = turns[0]?.startedAt || createdAt
+  const spanEnd = Math.max(spanStart, turns.at(-1)?.endedAt
+    ? turns.reduce((latest, entry) => Math.max(latest, entry.endedAt), 0)
+    : endedAt)
+  const durationMs = Math.max(0, spanEnd - spanStart)
+
+  const normalizedTimeline = turns.map((entry, index, list) => {
+    const start = Math.max(spanStart, Number(entry.startedAt) || spanStart)
+    const nextStart = index + 1 < list.length ? Number(list[index + 1].startedAt) || 0 : 0
+    const rawEnd = Number(entry.endedAt) || (nextStart && nextStart > start ? nextStart : spanEnd)
+    const end = Math.min(spanEnd, Math.max(start, rawEnd))
+    return {
+      ...entry,
+      ended: Boolean(entry.endedAt),
+      startedAt: start,
+      endedAt: end,
+      durationMs: Math.max(0, end - start),
+    }
+  })
+
+  // Merge active intervals to compute exact active vs. idle durations.
+  let activeDurationMs = 0
+  if (normalizedTimeline.length) {
+    const sortedIntervals = normalizedTimeline
+      .map((entry) => [entry.startedAt, entry.endedAt])
+      .sort((a, b) => a[0] - b[0])
+    let [curStart, curEnd] = sortedIntervals[0]
+    for (let i = 1; i < sortedIntervals.length; i += 1) {
+      const [nextStart, nextEnd] = sortedIntervals[i]
+      if (nextStart <= curEnd) {
+        curEnd = Math.max(curEnd, nextEnd)
+      } else {
+        activeDurationMs += Math.max(0, curEnd - curStart)
+        curStart = nextStart
+        curEnd = nextEnd
+      }
+    }
+    activeDurationMs += Math.max(0, curEnd - curStart)
+  }
+  activeDurationMs = Math.min(durationMs, activeDurationMs)
+  const idleDurationMs = Math.max(0, durationMs - activeDurationMs)
+
+  // Annotate idle gap before each turn so readers see real pauses between turns.
+  const timeline = normalizedTimeline.map((entry, index) => {
+    const prevEnd = index > 0 ? normalizedTimeline[index - 1].endedAt : spanStart
+    const gapBeforeMs = index > 0 ? Math.max(0, entry.startedAt - prevEnd) : 0
+    return { ...entry, gapBeforeMs }
+  })
+
+  // Keep the complete sequence. The report paginates without losing positions.
+  const sortAggDesc = (a, b) => (b.count - a.count) || (b.errors - a.errors) || a.name.localeCompare(b.name)
+  const capSkills = [...skillAgg.values()]
+    .map((entry) => ({
+      name: entry.name,
+      count: entry.count,
+      errors: entry.errors,
+      durationMs: entry.durationMs,
+      turns: [...entry.turnsSet].sort((a, b) => a - b),
+    }))
+    .sort(sortAggDesc)
+  const capMcps = [...mcpAgg.values()]
+    .map((srv) => ({
+      server: srv.server,
+      count: srv.count,
+      errors: srv.errors,
+      pending: srv.pending,
+      durationMs: srv.durationMs,
+      tools: [...srv.toolsMap.values()].sort(sortAggDesc),
+    }))
+    .sort((a, b) => (b.count - a.count) || (b.errors - a.errors) || a.server.localeCompare(b.server))
+  const capAgents = [...agentAgg.values()].sort(sortAggDesc)
+  const capCommands = [...commandAgg.values()].sort(sortAggDesc)
+  const capBuiltins = [...builtinAgg.values()].sort(sortAggDesc)
+
+  const serializedCalls = allCalls.map((c) => ({
+    fileId: c.fileId,
+    fileOp: c.fileOp,
+    retrySeq: c.retrySeq,
+    seq: c.seq,
+    time: c.time,
+    turn: c.turn,
+    category: c.category,
+    name: c.name,
+    displayName: c.displayName,
+    server: c.server,
+    detail: c.detail,
+    durationMs: c.durationMs,
+    status: c.status,
+    errorCode: c.errorCode,
+    errorReason: c.errorReason,
+    errorKind: c.errorKind,
+  }))
+  const callsTotal = allCalls.length
+  const callsOmitted = Math.max(0, callsTotal - serializedCalls.length)
 
   return {
     generatedAt: Date.now(),
@@ -1074,19 +1450,27 @@ function analyze(session) {
       id: String(session?.id ?? header.id ?? ''),
       topic,
       cwd: collapsePath(header.cwd ?? ''),
-      createdAt,
-      endedAt,
-      durationMs: Math.max(0, endedAt - createdAt),
+      createdAt: spanStart,
+      endedAt: spanEnd,
+      durationMs,
+      activeDurationMs,
+      idleDurationMs,
       prompts: prompts.length,
+      humanMessages,
       userMessages,
       assistantMessages,
       turns: turns.length,
       toolCalls,
       fileCount: files.size,
-      inputTokens,
-      outputTokens,
+      writeFileCount,
+      successfulWrites,
+      readFileCount: fileList.filter(f => f.reads || f.searches).length,
+      openTodos,
+      completedTodos,
+      ...tokens,
     },
     prompts,
+    lastReplyTurn,
     conclusion: truncate(lastReply, CONCLUSION_CHARS),
     /**
      * The whole conversation, in order, parsed once for both renderers.
@@ -1104,40 +1488,134 @@ function analyze(session) {
       blocks: parseMarkdown(entry.text),
     })),
     transcriptChars,
+    transcriptDropped,
     /** The last reply, pre-parsed for the panel; `conclusion` stays plain text. */
     conclusionBlocks: parseMarkdown(truncate(lastReply, CONCLUSION_CHARS)),
-    todos,
+    todos: sortedTodos,
     tools: toolList,
+    capabilities: {
+      totalCalls: callsTotal,
+      totalErrors: totalCapErrors,
+      totalDurationMs: totalCapDurationMs,
+      counts: capCounts,
+      skills: capSkills,
+      mcps: capMcps,
+      agents: capAgents,
+      commands: capCommands,
+      builtins: capBuiltins,
+      calls: serializedCalls,
+      callsTotal,
+      callsOmitted,
+    },
     files: fileList,
-    timeline: turns.slice(-MAX_TIMELINE).map((entry) => ({
-      turn: entry.turn,
-      startedAt: entry.startedAt,
-      durationMs: Math.max(0, (entry.endedAt || endedAt) - entry.startedAt),
-      reason: entry.reason,
-      prompt: entry.prompt,
-    })),
+    timeline,
     errors,
   }
 }
 
-/** `12s`, `3m 04s`, `1h 12m` — compact and language-light. */
+/** `12s`, `3m 04s`, `8h 34m` — compact, consistent spacing across surfaces. */
 function durationText(ms, labels) {
-  const total = Math.max(0, Math.round(Number(ms) || 0) / 1000)
+  const total = Math.max(0, Math.round((Number(ms) || 0) / 1000))
+  const isEn = labels === LABELS.en
   if (total < 60) return `${Math.round(total)}${labels.seconds}`
   if (total < 3600) {
     const minutes = Math.floor(total / 60)
     const seconds = Math.round(total % 60)
-    return `${minutes}${labels.minutes} ${String(seconds).padStart(2, '0')}${labels.seconds}`
+    if (minutes >= 5 && seconds === 0) return `${minutes}${labels.minutes}`
+    return isEn
+      ? `${minutes}m ${String(seconds).padStart(2, '0')}s`
+      : `${minutes}分${seconds ? `${String(seconds).padStart(2, '0')}秒` : ''}`
   }
-  const hours = Math.floor(total / 3600)
-  const minutes = Math.round((total % 3600) / 60)
-  return `${hours}${labels.hours} ${minutes}${labels.minutes}`
+  const hours = Math.floor(Math.round(total / 60) / 60)
+  const minutes = Math.round(total / 60) % 60
+  if (isEn) return `${hours}h ${String(minutes).padStart(2, '0')}m`
+  return `${hours}小时${minutes ? `${minutes}分` : ''}`
+}
+
+function callDuration(ms, labels) {
+  return ms > 0 && ms < 1000 ? ms + 'ms' : durationText(ms, labels)
+}
+
+function pad2(value) {
+  return String(value).padStart(2, '0')
+}
+
+function hmText(time) {
+  if (!Number.isFinite(Number(time)) || !time) return ''
+  const d = new Date(Number(time))
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+function mdText(time) {
+  if (!Number.isFinite(Number(time)) || !time) return ''
+  const d = new Date(Number(time))
+  return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`
+}
+
+function sameCalendarDay(a, b) {
+  const da = new Date(Number(a) || 0)
+  const db = new Date(Number(b) || 0)
+  return da.getFullYear() === db.getFullYear() && da.getMonth() === db.getMonth() && da.getDate() === db.getDate()
+}
+
+/** Human-readable start → end window, explicitly flagging cross-day sessions. */
+function timeRangeInfo(startMs, endMs, labels) {
+  const s = Number(startMs) || Date.now()
+  const e = Math.max(s, Number(endMs) || s)
+  const crossDay = !sameCalendarDay(s, e)
+  const startHm = hmText(s)
+  const endHm = hmText(e)
+  const full = crossDay
+    ? `${mdText(s)} ${startHm} → ${mdText(e)} ${endHm}`
+    : `${mdText(s)} ${startHm}–${endHm}`
+  const short = crossDay ? `${startHm}–${endHm}` : `${startHm}–${endHm}`
+  return {
+    crossDay,
+    startHm,
+    endHm,
+    full,
+    short,
+    caption: crossDay ? labels.crossDay : labels.sameDay,
+  }
+}
+
+/** Demote headings inside embedded Markdown so document outline stays clean. */
+function shiftMarkdownHeadings(text, minLevel = 4) {
+  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n')
+  let inFence = false
+  let minFound = 7
+  for (const line of lines) {
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence
+      continue
+    }
+    if (inFence) continue
+    const m = /^(\s*)(#{1,6})\s+/.exec(line)
+    if (m && m[2].length < minFound) minFound = m[2].length
+  }
+  if (minFound >= minLevel || minFound === 7) return String(text ?? '')
+  const delta = minLevel - minFound
+  inFence = false
+  return lines
+    .map((line) => {
+      if (/^\s*```/.test(line)) {
+        inFence = !inFence
+        return line
+      }
+      if (inFence) return line
+      return line.replace(/^(\s*)(#{1,6})(\s+)/, (full, indent, hashes, sp) => {
+        const nextLevel = Math.min(6, hashes.length + delta)
+        return `${indent}${'#'.repeat(nextLevel)}${sp}`
+      })
+    })
+    .join('\n')
 }
 
 function clockText(time) {
   if (!Number.isFinite(Number(time)) || !time) return ''
   try {
-    return new Date(Number(time)).toLocaleTimeString()
+    const d = new Date(Number(time))
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
   } catch {
     return ''
   }
@@ -1145,7 +1623,8 @@ function clockText(time) {
 
 function stampText(time) {
   try {
-    return new Date(Number(time) || Date.now()).toLocaleString()
+    const d = new Date(Number(time) || Date.now())
+    return `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
   } catch {
     return ''
   }
@@ -1162,954 +1641,330 @@ function fill(template, values) {
   )
 }
 
-/** The sentence a reader meets before the cards: size, then shape, of the work. */
+/** The sentence a reader meets first: real time window + active/idle split + output. */
 function summaryText(analysis, labels) {
   const session = analysis.session
-  // `prompts` and `files` are capped for display; the sentence must not be.
-  return fill(labels.summary, {
+  const range = timeRangeInfo(session.createdAt, session.endedAt, labels)
+  const promptCount = session.humanMessages
+  if (session.idleDurationMs >= 60 * 1000 && session.turns > 0) {
+    return fill(labels.summary, {
+      span: durationText(session.durationMs, labels),
+      range: range.full,
+      turns: session.turns,
+      prompts: promptCount,
+      active: durationText(session.activeDurationMs, labels),
+      idle: durationText(session.idleDurationMs, labels),
+      writeFiles: session.writeFileCount ?? 0,
+    })
+  }
+  return fill(labels.summaryCompact, {
+    span: durationText(session.durationMs, labels),
+    range: range.full,
     turns: session.turns,
-    prompts: session.userMessages,
-    tools: session.toolCalls,
+    prompts: promptCount,
     files: session.fileCount,
-    duration: durationText(session.durationMs, labels),
   })
 }
 
 function renderMarkdown(analysis, labels) {
-  const lines = []
-  const session = analysis.session
-  lines.push(`# ${session.topic || labels.docTitle}`)
-  lines.push('')
-  lines.push(`> ${summaryText(analysis, labels)}`)
-  lines.push('')
-  lines.push(`> ${labels.footer}`)
-  lines.push(
-    `> ${labels.generated}: ${stampText(analysis.generatedAt)} · ${labels.session}: ${session.id}`,
-  )
-  lines.push('')
-  lines.push(`## ${labels.overview}`)
-  lines.push('')
-  lines.push(
-    `- ${labels.turns}: ${session.turns}`,
-    `- ${labels.userMessages}: ${session.userMessages}`,
-    `- ${labels.assistantMessages}: ${session.assistantMessages}`,
-    `- ${labels.toolCalls}: ${session.toolCalls}`,
-    `- ${labels.duration}: ${durationText(session.durationMs, labels)}`,
-    `- ${labels.tokens}: ${session.inputTokens + session.outputTokens} (${session.inputTokens} in / ${session.outputTokens} out)`,
-  )
-  lines.push('')
-
-  if (analysis.prompts.length) {
-    lines.push(`## ${labels.prompts}`)
-    lines.push('')
-    for (const prompt of analysis.prompts) {
-      const body = prompt.text.replace(/\n{2,}/g, '\n').trim()
-      lines.push(`1. ${body.replace(/\n/g, '\n   ')}`)
-    }
-    lines.push('')
+  const { session, capabilities: cap, timeline, todos, transcript, files } = analysis
+  const t = (zh, en) => (labels === LABELS.en ? en : zh)
+  const round = (n) => (n ? 'R' + pad2(n) : '—')
+  const cell = (value) =>
+    String(value ?? '')
+      .replace(/\r?\n+/g, ' ')
+      .replace(/\|/g, '\\|')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .trim() || '—'
+  const lines = ['# ' + cell(session.topic || labels.docTitle), '', '> ' + summaryText(analysis, labels), '']
+  const title = (text) => lines.push('## ' + text, '')
+  const table = (head, rows) => {
+    const row = (values) => '| ' + values.map(cell).join(' | ') + ' |'
+    lines.push(row(head), row(head.map(() => '---')), ...rows.map(row), '')
   }
-
-  // The conversation itself, unrendered: this export is Markdown, so the
-  // original source text is what belongs here — re-serialising the parsed
-  // blocks would only risk losing what the parser did not understand.
-  if (analysis.transcript.length) {
-    lines.push(`## ${labels.transcript}`)
-    lines.push('')
-    for (const entry of analysis.transcript) {
-      const role = pick(labels.role, entry.role) ?? entry.role
-      const meta = [clockText(entry.time)]
-      if (entry.source) meta.push(entry.source)
-      if (entry.truncated) meta.push(labels.truncated)
-      lines.push(`### ${role} · ${meta.filter(Boolean).join(' · ')}`)
-      lines.push('')
-      lines.push(entry.text)
-      lines.push('')
-    }
+  const groups = {
+    skill: labels.capSkill,
+    mcp: 'MCP',
+    agent: labels.capAgent,
+    command: labels.capCommand,
+    builtin: labels.capBuiltin,
   }
-
+  const failures = cap.calls.filter((c) => c.status === 'error')
+  const retry = (c) =>
+    c.retrySeq
+      ? '#' + c.retrySeq + t(' 同参重试成功', ' succeeded on retry')
+      : t('未见同参成功重试', 'No successful identical retry recorded')
+  const duration = (ms) => callDuration(ms, labels)
+  const input = t('输入', 'Input'),
+    output = t('输出', 'Output'),
+    cache = t('缓存读取', 'Cache reads')
+  const window = timeRangeInfo(session.createdAt, session.endedAt, labels)
+  table(
+    [
+      labels.timeWindow,
+      labels.activeDuration,
+      labels.duration,
+      labels.idleDuration,
+      labels.userMessages,
+      labels.assistantMessages,
+    ],
+    [
+      [
+        window.full,
+        duration(session.activeDurationMs),
+        duration(session.durationMs),
+        duration(session.idleDurationMs),
+        session.humanMessages,
+        session.assistantMessages,
+      ],
+    ],
+  )
   if (analysis.conclusion) {
-    lines.push(`## ${labels.conclusion}`)
-    lines.push('')
-    lines.push(analysis.conclusion)
-    lines.push('')
+    title(t('最后回复', 'Last reply') + (analysis.lastReplyTurn ? ' · ' + round(analysis.lastReplyTurn) : ''))
+    lines.push(shiftMarkdownHeadings(analysis.conclusion, 3), '')
   }
-
-  if (analysis.todos.length) {
-    lines.push(`## ${labels.todos}`)
-    lines.push('')
-    for (const todo of analysis.todos) {
-      const mark = todo.status === 'completed' ? 'x' : ' '
-      const status = pick(labels.status, todo.status) ?? todo.status
-      lines.push(`- [${mark}] ${todo.content}${todo.status === 'completed' ? '' : ` · ${status}`}`)
+  if (todos.length) {
+    title(t('待办记录', 'Checklist'))
+    for (const item of todos) {
+      const mark = item.status === 'completed' ? '[x] ' : item.status === 'cancelled' ? '' : '[ ] '
+      lines.push(
+        '- ' + mark + cell(item.content) + ' · ' + pick(labels.status, item.status) + ' · ' + round(item.turn),
+      )
     }
     lines.push('')
   }
-
-  if (analysis.tools.length) {
-    lines.push(`## ${labels.tools}`)
-    lines.push('')
-    for (const tool of analysis.tools) {
-      const failed = tool.errors ? ` · ${tool.errors}✗` : ''
-      lines.push(`- \`${tool.name}\` × ${tool.count}${failed}`)
+  title(t('执行概览', 'Execution overview'))
+  lines.push(
+    `- ${labels.capTotalCalls} ${cap.totalCalls} · ${labels.capFailed} ${cap.totalErrors} · ${labels.capPending} ${
+      cap.calls.filter((c) => c.status === 'pending').length
+    }`,
+    '- ' +
+      Object.entries(groups)
+        .map(([k, v]) => v + ' ' + cap.counts[k])
+        .join(' · '),
+    `- ${t('成功写入', 'Successful writes')} ${session.successfulWrites} · ${t('写入文件数', 'Files written')} ${
+      session.writeFileCount
+    }`,
+    `- Token ${session.totalTokens} · ${input} ${session.inputTokens} · ${output} ${session.outputTokens} · ${cache} ${session.cacheReadTokens}`,
+    '',
+  )
+  if (timeline.length) {
+    title(t('每轮工作量', 'Work by turn'))
+    table(
+      [
+        labels.capTurnCol,
+        t('提问', 'Request'),
+        labels.timeWindow,
+        labels.capDurCol,
+        labels.toolCalls,
+        'MCP',
+        labels.capFailed,
+        t('成功写入', 'Writes'),
+        input,
+        output,
+        cache,
+        'Token',
+        labels.capStatusCol,
+      ],
+      timeline.map((r) => [
+        round(r.turn),
+        r.prompt || labels.autoPrefix,
+        timeRangeInfo(r.startedAt, r.endedAt, labels).full,
+        duration(r.durationMs),
+        r.toolCalls,
+        r.mcp,
+        r.errors,
+        r.successfulWrites,
+        r.inputTokens,
+        r.outputTokens,
+        r.cacheReadTokens,
+        r.totalTokens,
+        r.ended
+          ? pick(labels.reason, r.reason) || r.reason || t('已结束', 'Ended')
+          : t('未记录结束', 'No end recorded'),
+      ]),
+    )
+  }
+  if (cap.skills.length || cap.mcps.length) {
+    title(t('技能与 MCP 服务', 'Skills and MCP servers'))
+    for (const skill of cap.skills) {
+      lines.push(
+        `- ${cell(skill.name)} × ${skill.count} · ${skill.turns.map(round).join(', ')} · ${labels.capFailed} ${
+          skill.errors
+        } · ${duration(skill.durationMs)}`,
+      )
     }
     lines.push('')
-  }
-
-  if (analysis.files.length) {
-    lines.push(`## ${labels.files}`)
-    lines.push('')
-    for (const file of analysis.files) {
-      const ops = file.ops.map((op) => pick(labels.ops, op) ?? op).join('/')
-      lines.push(`- \`${file.path}\` · ${ops}`)
+    if (cap.mcps.length) {
+      table(
+        [
+          t('服务', 'Server'),
+          labels.capTotalCalls,
+          labels.capFailed,
+          labels.capPending,
+          t('成功率', 'Success rate'),
+          t('工具与次数', 'Calls by tool'),
+        ],
+        cap.mcps.map((s) => [
+          s.server,
+          s.count,
+          s.errors,
+          s.pending,
+          (((s.count - s.pending - s.errors) * 100) / s.count).toFixed(1) + '%',
+          s.tools
+            .map(
+              (tool) =>
+                tool.name +
+                ' × ' +
+                tool.count +
+                (tool.errors ? ' (' + labels.capFailed + ' ' + tool.errors + ')' : ''),
+            )
+            .join(' · '),
+        ]),
+      )
     }
-    lines.push('')
   }
-
-  if (analysis.errors.length) {
-    lines.push(`## ${labels.errors}`)
-    lines.push('')
-    for (const error of analysis.errors) {
-      lines.push(`- \`${error.name}\` ${error.code}${error.reason ? ` · ${error.reason}` : ''}`)
+  if (failures.length) {
+    title(t('失败追踪', 'Failure tracking'))
+    lines.push(
+      t(
+        '只匹配同一轮中，失败后用相同工具和原始参数发起的成功调用。单次调用失败不能说明任务失败。',
+        'A retry must start after a failure with the same turn, tool and original arguments. A failed call does not establish the outcome of the task.',
+      ),
+      '',
+    )
+    table(
+      ['#', labels.capTurnCol, labels.capNameCol, t('原因', 'Reason'), t('后续记录', 'Follow-up')],
+      failures.map((c) => [
+        c.seq,
+        round(c.turn),
+        c.name,
+        [c.errorCode, c.errorReason || errorLabel(c.errorKind, labels)].filter(Boolean).join(' · '),
+        retry(c),
+      ]),
+    )
+  }
+  if (transcript.length || analysis.transcriptDropped) {
+    title(labels.transcript)
+    for (const entry of transcript) {
+      const role = pick(labels.role, entry.role) ?? entry.role
+      const meta = [
+        role,
+        clockText(entry.time),
+        entry.turn && round(entry.turn),
+        entry.role !== 'human' && entry.source,
+        entry.truncated && labels.truncated,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+      const folded = entry.role === 'context' || entry.role === 'notice'
+      lines.push(
+        folded ? '<details><summary>' + escapeHtml(meta) + '</summary>' : '### ' + cell(meta),
+        '',
+        shiftMarkdownHeadings(entry.text, 4),
+        '',
+      )
+      if (folded) lines.push('</details>', '')
     }
-    lines.push('')
+    if (analysis.transcriptDropped)
+      lines.push(fill(labels.transcriptDroppedNote, { count: analysis.transcriptDropped }), '')
   }
-
-  return lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n'
+  if (files.length) {
+    title(t('文件操作', 'File operations'))
+    table(
+      [
+        '#',
+        t('文件', 'File'),
+        t('写入成功', 'Written'),
+        t('写入失败', 'Write errors'),
+        t('写入待确认', 'Pending writes'),
+        labels.ops.read,
+        labels.ops.search,
+      ],
+      files.map((f) => [f.id, f.path, f.writes, f.failedWrites, f.pendingWrites, f.reads, f.searches]),
+    )
+  }
+  if (cap.calls.length) {
+    title(t('调用明细', 'Call details'))
+    table(
+      [
+        '#',
+        labels.capTimeCol,
+        labels.capTurnCol,
+        labels.capTypeCol,
+        labels.capNameCol,
+        labels.capDetailCol,
+        labels.capDurCol,
+        labels.capStatusCol,
+      ],
+      cap.calls.map((c) => [
+        c.seq,
+        (window.crossDay ? mdText(c.time) + ' ' : '') + clockText(c.time),
+        round(c.turn),
+        groups[c.category],
+        [c.server, c.displayName].filter(Boolean).join(' / '),
+        [c.fileId && 'F' + c.fileId, c.detail, c.errorCode, c.errorReason || errorLabel(c.errorKind, labels)]
+          .filter(Boolean)
+          .join(' · '),
+        c.status === 'pending' ? '—' : duration(c.durationMs),
+        c.status === 'error'
+          ? labels.capErr + ' · ' + retry(c)
+          : c.status === 'pending'
+            ? labels.capPending
+            : labels.capOk,
+      ]),
+    )
+  }
+  lines.push(
+    '---',
+    `*${labels.footer} · ${labels.generated} ${stampText(analysis.generatedAt)} · ${labels.session} ${cell(
+      session.id,
+    )}${session.cwd ? ' · ' + cell(session.cwd) : ''}*`,
+  )
+  return lines.join('\n').trim() + '\n'
 }
 
-function statTile(label, value) {
-  return `<div class="stat"><span class="stat-k">${escapeHtml(label)}</span><span class="stat-v">${escapeHtml(value)}</span></div>`
-}
+// Only the shared renderer belongs in a saved document. The desktop adapter
+// below the marker owns all Host requests and cannot run in a shared file.
+const clientSource = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+const desktopOffset = clientSource.indexOf('// DSH desktop entry')
+const reportScript = clientSource.slice(0, desktopOffset).replace(/<\/script/gi, '<\\/script')
 
-function section(id, title, hint, body) {
-  if (!body) return ''
-  return [
-    `<section class="card" id="${id}">`,
-    '<div class="card-head">',
-    `<h2>${escapeHtml(title)}</h2>`,
-    hint ? `<p>${escapeHtml(hint)}</p>` : '',
-    '</div>',
-    body,
-    '</section>',
-  ].join('')
+function reportPayload(analysis, labels) {
+  return {
+    messages: {
+      reason: labels.reason,
+      role: labels.role,
+      status: labels.status,
+      truncated: labels.truncated,
+      errors: Object.fromEntries(Object.keys(errorKinds).map((k) => [k, errorLabel(k, labels)])),
+    },
+    ok: true,
+    lang: labels === LABELS.en ? 'en' : 'zh',
+    labels: labels.docTitle,
+    summary: summaryText(analysis, labels),
+    analysis,
+    markdown: renderMarkdown(analysis, labels),
+    fileNames: { html: fileNameFor(analysis, labels, 'html'), md: fileNameFor(analysis, labels, 'md') },
+  }
 }
 
 function renderPage(analysis, labels) {
-  const session = analysis.session
-  const title = session.topic || labels.docTitle
-
-  const overview = `<div class="stats">${[
-    statTile(labels.turns, String(session.turns)),
-    statTile(labels.userMessages, String(session.userMessages)),
-    statTile(labels.assistantMessages, String(session.assistantMessages)),
-    statTile(labels.toolCalls, String(session.toolCalls)),
-    statTile(labels.duration, durationText(session.durationMs, labels)),
-    statTile(labels.tokens, `${session.inputTokens + session.outputTokens}`),
-  ].join('')}</div>`
-
-  const prompts = analysis.prompts.length
-    ? `<ol class="thread">${analysis.prompts
-      .map(
-        (prompt) =>
-          `<li><p>${escapeHtml(prompt.text)}</p><span class="meta">${escapeHtml(clockText(prompt.time))}</span></li>`,
-      )
-      .join('')}</ol>`
-    : `<p class="muted">${escapeHtml(labels.empty)}</p>`
-
-  const conclusion = analysis.conclusion
-    ? `<div class="prose md">${blocksToHtml(parseMarkdown(analysis.conclusion), labels)}</div>`
-    : ''
-
-  // The conversation itself: every message, in order. This is the section the
-  // reader came for, so it is rendered from the same block tokens the panel uses.
-  //
-  // Each row is a `<details>`: the exchange between the person and the assistant
-  // is open, everything else (harness context, teammate reports, subagent
-  // notices) starts folded. A reader scanning the conversation wants the answers,
-  // not the scaffolding; anyone who wants the rest opens it in one click.
-  const transcript = analysis.transcript.length
-    ? `<div class="convo">${analysis.transcript
-      .map((entry) => {
-        const role = pick(labels.role, entry.role) ?? entry.role
-        const meta = [clockText(entry.time)]
-        if (entry.source) meta.push(entry.source)
-        if (entry.truncated) meta.push(labels.truncated)
-        const open = entry.role === 'human' || entry.role === 'assistant'
-        return [
-          `<details class="msg" data-role="${escapeHtml(entry.role)}"${open ? ' open' : ''}>`,
-          `<summary class="msg-head"><span class="msg-role">${escapeHtml(role)}</span>`,
-          `<span class="msg-meta">${escapeHtml(meta.filter(Boolean).join(' · '))}</span>`,
-          // Only a folded row needs a preview; an open one already shows its body.
-          open ? '' : `<span class="msg-preview">${escapeHtml(previewText(entry.blocks))}</span>`,
-          '</summary>',
-          `<div class="msg-body md">${blocksToHtml(entry.blocks, labels)}</div>`,
-          '</details>',
-        ].join('')
-      })
-      .join('')}</div>`
-    : `<p class="muted">${escapeHtml(labels.empty)}</p>`
-
-  const todos = analysis.todos.length
-    ? `<ul class="rows">${analysis.todos
-      .map(
-        (todo) =>
-          `<li><span class="chip" data-status="${escapeHtml(todo.status)}">${escapeHtml(pick(labels.status, todo.status) ?? todo.status)}</span><span>${escapeHtml(todo.content)}</span></li>`,
-      )
-      .join('')}</ul>`
-    : `<p class="muted">${escapeHtml(labels.noTodos)}</p>`
-
-  const tools = analysis.tools.length
-    ? `<ul class="rows">${analysis.tools
-      .map(
-        (tool) =>
-          `<li><code>${escapeHtml(tool.name)}</code><span class="count">× ${tool.count}</span>${tool.errors ? `<span class="chip chip-bad">${tool.errors} ✗</span>` : ''}</li>`,
-      )
-      .join('')}</ul>`
-    : ''
-
-  const files = analysis.files.length
-    ? `<ul class="rows">${analysis.files
-      .map(
-        (file) =>
-          `<li><code class="path">${escapeHtml(file.path)}</code>${file.ops
-            .map((op) => `<span class="chip">${escapeHtml(pick(labels.ops, op) ?? op)}</span>`)
-            .join('')}</li>`,
-      )
-      .join('')}</ul>`
-    : `<p class="muted">${escapeHtml(labels.noFiles)}</p>`
-
-  const timeline = analysis.timeline.length
-    ? `<ul class="rows timeline">${analysis.timeline
-      .map(
-        (entry) =>
-          `<li><span class="turn">#${entry.turn}</span><span class="grow">${escapeHtml(entry.prompt || '—')}</span><span class="meta">${escapeHtml(durationText(entry.durationMs, labels))}${entry.reason ? ` · ${escapeHtml(pick(labels.reason, entry.reason) ?? entry.reason)}` : ''}</span></li>`,
-      )
-      .join('')}</ul>`
-    : ''
-
-  const errors = analysis.errors.length
-    ? `<ul class="rows">${analysis.errors
-      .map(
-        (error) =>
-          `<li><code>${escapeHtml(error.name)}</code><span class="chip chip-bad">${escapeHtml(error.code)}</span><span class="grow">${escapeHtml(error.reason)}</span></li>`,
-      )
-      .join('')}</ul>`
-    : ''
-
-  const mermaidLabels = JSON.stringify({
-    chart: labels.mermaidChart || (labels === LABELS.en ? 'View chart' : '查看图表'),
-    code: labels.mermaidCode || (labels === LABELS.en ? 'View source' : '查看源码'),
-    error: labels.mermaidError || (labels === LABELS.en ? 'Diagram render error, original source shown' : '图表渲染异常，已显示原始代码'),
-    zoom: labels.mermaidZoom || (labels === LABELS.en ? 'Zoom' : '放大'),
-    download: labels.mermaidDownload || (labels === LABELS.en ? 'Download image' : '下载图片'),
-    zoomIn: labels.mermaidZoomIn || (labels === LABELS.en ? 'Zoom in' : '放大'),
-    zoomOut: labels.mermaidZoomOut || (labels === LABELS.en ? 'Zoom out' : '缩小'),
-    zoomReset: labels.mermaidZoomReset || (labels === LABELS.en ? 'Fit to screen' : '自适应'),
-    zoomActual: labels.mermaidZoomActual || (labels === LABELS.en ? '1:1 Actual size' : '1:1 原图'),
-    close: labels.mermaidClose || (labels === LABELS.en ? 'Close' : '关闭'),
-  })
-
-  const mermaidScript = `<script>
-(function() {
-  const blocks = document.querySelectorAll('.mermaid-block');
-  if (!blocks.length) return;
-
-  const labels = ${mermaidLabels};
-
-  async function getMermaid() {
-    if (window.mermaid) return window.mermaid;
-    const CDNS = [
-      'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs',
-      'https://unpkg.com/mermaid@11/dist/mermaid.esm.min.mjs'
-    ];
-    for (const url of CDNS) {
-      try {
-        const mod = await Promise.race([
-          import(/* webpackIgnore: true */ url),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000))
-        ]);
-        const m = mod && mod.default ? mod.default : mod;
-        if (m && typeof m.render === 'function') return m;
-      } catch (e) {}
-    }
-    return await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('timeout')), 5000);
-      const s = document.createElement('script');
-      s.src = 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js';
-      s.onload = () => {
-        clearTimeout(timer);
-        if (window.mermaid) resolve(window.mermaid);
-        else reject(new Error('Mermaid not found'));
-      };
-      s.onerror = () => {
-        clearTimeout(timer);
-        reject(new Error('Failed to load Mermaid'));
-      };
-      document.head.appendChild(s);
-    });
-  }
-
-  let modalState = {
-    active: false,
-    scale: 1,
-    fitScale: 1,
-    x: 0,
-    y: 0,
-    origWidth: 0,
-    origHeight: 0,
-    isDragging: false,
-    dragStartX: 0,
-    dragStartY: 0,
-    startPosX: 0,
-    startPosY: 0,
-    canvasEl: null,
-    bodyEl: null,
-    scaleEl: null,
-  };
-
-  function updateTransform() {
-    if (!modalState.canvasEl) return;
-    modalState.canvasEl.style.transform = 'translate3d(' + modalState.x + 'px, ' + modalState.y + 'px, 0) scale(' + modalState.scale + ')';
-    if (modalState.scaleEl) {
-      modalState.scaleEl.textContent = Math.round(modalState.scale * 100) + '%';
-    }
-  }
-
-  function zoomTo(newScale, anchorX, anchorY) {
-    if (!modalState.bodyEl) return;
-    newScale = Math.min(5.0, Math.max(0.2, newScale));
-    if (Math.abs(newScale - modalState.scale) < 0.0001) return;
-
-    const vw = modalState.bodyEl.clientWidth || (window.innerWidth * 0.96);
-    const vh = modalState.bodyEl.clientHeight || (window.innerHeight * 0.94);
-    const ax = anchorX !== undefined ? anchorX : vw / 2;
-    const ay = anchorY !== undefined ? anchorY : vh / 2;
-
-    const ratio = newScale / modalState.scale;
-    modalState.x = ax - (ax - modalState.x) * ratio;
-    modalState.y = ay - (ay - modalState.y) * ratio;
-    modalState.scale = newScale;
-    updateTransform();
-  }
-
-  function resetZoom(fitOnly) {
-    if (!modalState.bodyEl || !modalState.origWidth || !modalState.origHeight) return;
-    const vw = modalState.bodyEl.clientWidth || (window.innerWidth * 0.96);
-    const vh = modalState.bodyEl.clientHeight || (window.innerHeight * 0.94);
-    const pad = 48;
-    const fitW = Math.max(10, vw - pad);
-    const fitH = Math.max(10, vh - pad);
-    let fitScale = Math.min(fitW / modalState.origWidth, fitH / modalState.origHeight);
-    if (!Number.isFinite(fitScale) || fitScale <= 0) fitScale = 1;
-    modalState.fitScale = Math.min(3.0, Math.max(0.2, fitScale));
-
-    let targetScale;
-    if (fitOnly) {
-      targetScale = modalState.fitScale;
-    } else {
-      // 初始清晰自适应比例：若图表超大导致 fitScale < 0.55，以清晰字号比例(0.7~1.0)居中展示
-      targetScale = modalState.fitScale < 0.55 ? Math.min(1.0, Math.max(modalState.fitScale, 0.7)) : modalState.fitScale;
-    }
-    modalState.scale = targetScale;
-    modalState.x = (vw - modalState.origWidth * targetScale) / 2;
-    modalState.y = Math.max(20, (vh - modalState.origHeight * targetScale) / 2);
-    updateTransform();
-  }
-
-  function setActualSize() {
-    if (!modalState.bodyEl || !modalState.origWidth || !modalState.origHeight) return;
-    const vw = modalState.bodyEl.clientWidth || (window.innerWidth * 0.96);
-    const vh = modalState.bodyEl.clientHeight || (window.innerHeight * 0.94);
-    modalState.scale = 1.0;
-    modalState.x = (vw - modalState.origWidth) / 2;
-    modalState.y = Math.max(20, (vh - modalState.origHeight) / 2);
-    updateTransform();
-  }
-
-  function initModal() {
-    let modalEl = document.getElementById('mermaid-modal');
-    if (!modalEl) {
-      modalEl = document.createElement('div');
-      modalEl.id = 'mermaid-modal';
-      modalEl.className = 'mermaid-modal';
-      modalEl.style.display = 'none';
-      modalEl.setAttribute('aria-hidden', 'true');
-      const closeTitle = labels.close || '关闭';
-      const zoomInTitle = labels.zoomIn || '放大';
-      const zoomOutTitle = labels.zoomOut || '缩小';
-      const resetTitle = labels.zoomReset || '自适应';
-      const actualTitle = labels.zoomActual || '1:1 原图';
-      modalEl.innerHTML = '<div class="mermaid-modal-container">' +
-        '<div class="mermaid-modal-toolbar">' +
-          '<button type="button" class="mermaid-modal-btn" data-action="zoom-out" title="' + zoomOutTitle + '">' +
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"></line></svg>' +
-          '</button>' +
-          '<span class="mermaid-modal-scale">100%</span>' +
-          '<button type="button" class="mermaid-modal-btn" data-action="zoom-in" title="' + zoomInTitle + '">' +
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>' +
-          '</button>' +
-          '<span class="mermaid-modal-divider"></span>' +
-          '<button type="button" class="mermaid-modal-btn" data-action="zoom-actual" title="' + actualTitle + '">1:1</button>' +
-          '<button type="button" class="mermaid-modal-btn" data-action="zoom-reset" title="' + resetTitle + '">Fit</button>' +
-          '<span class="mermaid-modal-divider"></span>' +
-          '<button type="button" class="mermaid-modal-btn mermaid-modal-btn-close" data-action="close" title="' + closeTitle + '">&times;</button>' +
-        '</div>' +
-        '<button type="button" class="mermaid-modal-close" title="' + closeTitle + '" aria-label="' + closeTitle + '">&times;</button>' +
-        '<div class="mermaid-modal-body"></div>' +
-      '</div>';
-      document.body.appendChild(modalEl);
-    }
-    if (!modalEl._hasModalListener) {
-      modalEl._hasModalListener = true;
-      const bodyEl = modalEl.querySelector('.mermaid-modal-body');
-
-      modalEl.addEventListener('click', (e) => {
-        const closeBtn = e.target.closest('.mermaid-modal-close, [data-action="close"]');
-        if (closeBtn) {
-          closeModal();
-          return;
-        }
-        if (e.target === modalEl) {
-          closeModal();
-          return;
-        }
-        const actionBtn = e.target.closest('.mermaid-modal-btn[data-action]');
-        if (actionBtn) {
-          const action = actionBtn.getAttribute('data-action');
-          if (action === 'zoom-in') zoomTo(modalState.scale * 1.25);
-          else if (action === 'zoom-out') zoomTo(modalState.scale / 1.25);
-          else if (action === 'zoom-actual') setActualSize();
-          else if (action === 'zoom-reset') resetZoom(true);
-        }
-      });
-
-      if (bodyEl) {
-        bodyEl.addEventListener('wheel', (e) => {
-          e.preventDefault();
-          const rect = bodyEl.getBoundingClientRect();
-          const mouseX = e.clientX - rect.left;
-          const mouseY = e.clientY - rect.top;
-          const factor = e.deltaY < 0 ? 1.15 : (1 / 1.15);
-          zoomTo(modalState.scale * factor, mouseX, mouseY);
-        }, { passive: false });
-
-        bodyEl.addEventListener('mousedown', (e) => {
-          if (e.button !== 0) return;
-          modalState.isDragging = true;
-          modalState.dragStartX = e.clientX;
-          modalState.dragStartY = e.clientY;
-          modalState.startPosX = modalState.x;
-          modalState.startPosY = modalState.y;
-          bodyEl.classList.add('panning');
-          e.preventDefault();
-        });
-
-        bodyEl.addEventListener('dblclick', (e) => {
-          const rect = bodyEl.getBoundingClientRect();
-          const mouseX = e.clientX - rect.left;
-          const mouseY = e.clientY - rect.top;
-          if (modalState.scale > modalState.fitScale * 1.3) {
-            zoomTo(modalState.fitScale, mouseX, mouseY);
-          } else {
-            zoomTo(Math.max(1.0, modalState.fitScale * 2), mouseX, mouseY);
-          }
-        });
-      }
-
-      window.addEventListener('mousemove', (e) => {
-        if (!modalState.isDragging) return;
-        const dx = e.clientX - modalState.dragStartX;
-        const dy = e.clientY - modalState.dragStartY;
-        modalState.x = modalState.startPosX + dx;
-        modalState.y = modalState.startPosY + dy;
-        updateTransform();
-      });
-
-      window.addEventListener('mouseup', () => {
-        if (modalState.isDragging) {
-          modalState.isDragging = false;
-          if (modalState.bodyEl) modalState.bodyEl.classList.remove('panning');
-        }
-      });
-
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' || e.key === 'Esc') {
-          closeModal();
-        }
-      });
-    }
-    return modalEl;
-  }
-
-  function openModal(svg) {
-    if (!svg) return;
-    const modal = initModal();
-    const body = modal.querySelector('.mermaid-modal-body');
-    const scaleEl = modal.querySelector('.mermaid-modal-scale');
-    if (!body) return;
-    body.innerHTML = '';
-
-    const canvasEl = document.createElement('div');
-    canvasEl.className = 'mermaid-modal-canvas';
-
-    const clone = svg.cloneNode(true);
-    clone.removeAttribute('id');
-    if (clone.style) {
-      clone.style.removeProperty('max-width');
-      clone.style.removeProperty('max-height');
-      clone.style.removeProperty('width');
-      clone.style.removeProperty('height');
-    }
-
-    let origWidth = 0;
-    let origHeight = 0;
-    if (clone.viewBox && clone.viewBox.baseVal && clone.viewBox.baseVal.width > 0) {
-      origWidth = clone.viewBox.baseVal.width;
-      origHeight = clone.viewBox.baseVal.height;
-    } else {
-      const vbAttr = clone.getAttribute('viewBox');
-      if (vbAttr) {
-        const parts = vbAttr.trim().split(/[\s,]+/).map(Number);
-        if (parts.length === 4 && parts[2] > 0 && parts[3] > 0) {
-          origWidth = parts[2];
-          origHeight = parts[3];
-        }
-      }
-    }
-    if (!origWidth || !origHeight) {
-      try {
-        const bbox = svg.getBBox ? svg.getBBox() : null;
-        if (bbox && bbox.width > 0 && bbox.height > 0) {
-          origWidth = bbox.width;
-          origHeight = bbox.height;
-        }
-      } catch (e) {}
-    }
-    if (!origWidth || !origHeight) {
-      const rect = svg.getBoundingClientRect();
-      origWidth = rect.width || 800;
-      origHeight = rect.height || 600;
-    }
-
-    clone.setAttribute('width', String(origWidth));
-    clone.setAttribute('height', String(origHeight));
-    clone.style.width = origWidth + 'px';
-    clone.style.height = origHeight + 'px';
-
-    canvasEl.appendChild(clone);
-    body.appendChild(canvasEl);
-
-    modalState.canvasEl = canvasEl;
-    modalState.bodyEl = body;
-    modalState.scaleEl = scaleEl;
-    modalState.origWidth = origWidth;
-    modalState.origHeight = origHeight;
-    modalState.active = true;
-
-    modal.classList.add('active');
-    modal.style.display = 'flex';
-    modal.setAttribute('aria-hidden', 'false');
-
-    requestAnimationFrame(() => {
-      resetZoom(false);
-    });
-  }
-
-  function closeModal() {
-    const modal = document.getElementById('mermaid-modal');
-    if (!modal) return;
-    modal.classList.remove('active');
-    modal.style.display = 'none';
-    modal.setAttribute('aria-hidden', 'true');
-    const body = modal.querySelector('.mermaid-modal-body');
-    if (body) {
-      body.innerHTML = '';
-      body.classList.remove('panning');
-    }
-    modalState.active = false;
-    modalState.isDragging = false;
-    modalState.canvasEl = null;
-  }
-
-  function downloadSvg(chartEl) {
-    const svg = chartEl ? chartEl.querySelector('svg') : null;
-    if (!svg) return;
-    let svgSource = svg.outerHTML;
-    if (!svgSource && typeof XMLSerializer !== 'undefined') {
-      svgSource = new XMLSerializer().serializeToString(svg);
-    }
-    if (!svgSource) return;
-    if (!svgSource.match(/^<svg[^>]+xmlns="http:\/\/www\.w3\.org\/2000\/svg"/)) {
-      svgSource = svgSource.replace(/^<svg/, '<svg xmlns="http://www.w3.org/2000/svg"');
-    }
-    if (!svgSource.match(/^<svg[^>]+"http:\/\/www\.w3\.org\/1999\/xlink"/)) {
-      svgSource = svgSource.replace(/^<svg/, '<svg xmlns:xlink="http://www.w3.org/1999/xlink"');
-    }
-    const blob = new Blob(['<?xml version="1.0" standalone="no"?>\r\n', svgSource], { type: 'image/svg+xml;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'mermaid-diagram-' + Date.now() + '.svg';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => {
-      if (a.parentNode) a.parentNode.removeChild(a);
-      URL.revokeObjectURL(url);
-    }, 100);
-  }
-
-  let renderSeq = 0;
-  async function renderDiagram(block, mermaid) {
-    const codeEl = block.querySelector('.mermaid-code code');
-    if (!codeEl) return;
-    if (!block._mermaidCode) {
-      block._mermaidCode = codeEl.textContent;
-    }
-    const rawCode = block._mermaidCode;
-    const chartEl = block.querySelector('.mermaid-chart');
-    const toggleBtn = block.querySelector('.mermaid-toggle-btn');
-    const zoomBtn = block.querySelector('.mermaid-zoom-btn');
-    const downloadBtn = block.querySelector('.mermaid-download-btn');
-    const btnText = toggleBtn ? toggleBtn.querySelector('.mermaid-btn-text') : null;
-
-    if (toggleBtn && !toggleBtn._hasToggleListener) {
-      toggleBtn._hasToggleListener = true;
-      toggleBtn.addEventListener('click', () => {
-        const isChart = block.getAttribute('data-view') !== 'code';
-        if (isChart) {
-          block.setAttribute('data-view', 'code');
-          chartEl.style.display = 'none';
-          codeEl.parentElement.style.display = '';
-          if (zoomBtn) zoomBtn.style.display = 'none';
-          if (downloadBtn) downloadBtn.style.display = 'none';
-          if (btnText) btnText.textContent = toggleBtn.getAttribute('data-label-chart') || labels.chart;
-        } else {
-          block.setAttribute('data-view', 'chart');
-          chartEl.style.display = '';
-          codeEl.parentElement.style.display = 'none';
-          if (zoomBtn) zoomBtn.style.display = '';
-          if (downloadBtn) downloadBtn.style.display = '';
-          if (btnText) btnText.textContent = toggleBtn.getAttribute('data-label-code') || labels.code;
-        }
-      });
-    }
-
-    if (zoomBtn && !zoomBtn._hasZoomListener) {
-      zoomBtn._hasZoomListener = true;
-      zoomBtn.addEventListener('click', () => {
-        const svg = chartEl.querySelector('svg');
-        if (svg) openModal(svg);
-      });
-    }
-
-    if (downloadBtn && !downloadBtn._hasDownloadListener) {
-      downloadBtn._hasDownloadListener = true;
-      downloadBtn.addEventListener('click', () => {
-        downloadSvg(chartEl);
-      });
-    }
-
-    const id = 'dsh-mermaid-' + (++renderSeq) + '-' + Math.random().toString(36).slice(2, 7);
-    try {
-      const { svg } = await mermaid.render(id, rawCode);
-      chartEl.innerHTML = svg;
-      block.setAttribute('data-rendered', 'true');
-      const prevErr = block.querySelector('.mermaid-error');
-      if (prevErr) prevErr.remove();
-
-      const currentView = block.getAttribute('data-view') || 'chart';
-      if (currentView === 'chart') {
-        chartEl.style.display = '';
-        codeEl.parentElement.style.display = 'none';
-        if (btnText && toggleBtn) {
-          btnText.textContent = toggleBtn.getAttribute('data-label-code') || labels.code;
-        }
-        if (zoomBtn) zoomBtn.style.display = '';
-        if (downloadBtn) downloadBtn.style.display = '';
-      } else {
-        chartEl.style.display = 'none';
-        codeEl.parentElement.style.display = '';
-        if (btnText && toggleBtn) {
-          btnText.textContent = toggleBtn.getAttribute('data-label-chart') || labels.chart;
-        }
-        if (zoomBtn) zoomBtn.style.display = 'none';
-        if (downloadBtn) downloadBtn.style.display = 'none';
-      }
-      if (toggleBtn) toggleBtn.style.display = '';
-    } catch (err) {
-      console.warn('Mermaid render error:', err);
-      const tmp = document.getElementById('d' + id);
-      if (tmp) tmp.remove();
-      block.setAttribute('data-rendered', 'error');
-      chartEl.style.display = 'none';
-      codeEl.parentElement.style.display = '';
-      if (toggleBtn) toggleBtn.style.display = 'none';
-      if (zoomBtn) zoomBtn.style.display = 'none';
-      if (downloadBtn) downloadBtn.style.display = 'none';
-
-      if (!block.querySelector('.mermaid-error')) {
-        const errBox = document.createElement('div');
-        errBox.className = 'mermaid-error';
-        const msg = err && err.message ? ': ' + err.message : '';
-        errBox.textContent = labels.error + msg;
-        block.insertBefore(errBox, codeEl.parentElement);
-      }
-    }
-  }
-
-  function initMermaid(mermaid, isDark) {
-    mermaid.initialize({
-      startOnLoad: false,
-      theme: isDark ? 'dark' : 'default',
-      securityLevel: 'strict',
-      fontFamily: '-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif',
-    });
-  }
-
-  async function boot() {
-    let mermaid;
-    try {
-      mermaid = await getMermaid();
-    } catch (e) {
-      console.warn('Mermaid could not be loaded; displaying raw code.', e);
-      return;
-    }
-
-    const mql = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-    let isDark = mql ? mql.matches : false;
-    initModal();
-    initMermaid(mermaid, isDark);
-
-    for (const block of blocks) {
-      await renderDiagram(block, mermaid);
-    }
-
-    if (mql) {
-      const onThemeChange = async (e) => {
-        isDark = e.matches;
-        initMermaid(mermaid, isDark);
-        for (const block of blocks) {
-          await renderDiagram(block, mermaid);
-        }
-      };
-      if (typeof mql.addEventListener === 'function') {
-        mql.addEventListener('change', onThemeChange);
-      } else if (typeof mql.addListener === 'function') {
-        mql.addListener(onThemeChange);
-      }
-    }
-
-    document.addEventListener('toggle', (e) => {
-      if (e.target && e.target.tagName === 'DETAILS' && e.target.open) {
-        const unrendered = e.target.querySelectorAll('.mermaid-block[data-rendered="false"]');
-        for (const b of unrendered) {
-          renderDiagram(b, mermaid);
-        }
-      }
-    }, true);
-  }
-
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', boot);
-  } else {
-    boot();
-  }
-})();
-</script>`
-
+  if (desktopOffset < 0) throw new Error('Missing report renderer')
+  const payload = reportPayload(analysis, labels)
+  const data = JSON.stringify(payload).replace(/</g, '\\u003c')
   return `<!DOCTYPE html>
-<html lang="${labels === LABELS.en ? 'en' : 'zh-CN'}">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex">
-<title>${escapeHtml(title)} · ${escapeHtml(labels.docTitle)}</title>
-<style>
-:root{
-  --bg:#f4f6fb; --panel:#ffffff; --ink:#15181f; --dim:#5c6472; --line:#e2e6ef;
-  --brand:#3f5cf6; --brand-soft:#eef1ff; --bad:#c0392b; --bad-soft:#fdeeec; --ok:#1f8a53; --ok-soft:#e9f7ee;
-}
-@media (prefers-color-scheme: dark){
-  :root{
-    --bg:#101216; --panel:#181b21; --ink:#e8ecf4; --dim:#98a1b2; --line:#282d37;
-    --brand:#8ba0ff; --brand-soft:#1d2540; --bad:#ff8b7d; --bad-soft:#3a1f1c; --ok:#6ad39a; --ok-soft:#16301f;
-  }
-}
-*{box-sizing:border-box}
-html,body{margin:0}
-body{background:var(--bg);color:var(--ink);font:15px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
-.wrap{max-width:920px;margin:0 auto;padding:44px 24px 64px}
-header.hero{margin-bottom:26px}
-.eyebrow{display:inline-flex;align-items:center;gap:8px;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--brand);font-weight:600}
-.eyebrow::before{content:"";width:22px;height:2px;border-radius:2px;background:var(--brand)}
-h1{margin:12px 0 8px;font-size:30px;line-height:1.28;letter-spacing:-.01em}
-.lead{margin:0;color:var(--dim);font-size:14px}
-.meta-row{margin-top:16px;display:flex;flex-wrap:wrap;gap:8px 18px;font-size:12px;color:var(--dim)}
-.meta-row code{font-size:12px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:18px 20px 20px;margin-bottom:16px}
-.card-head{margin-bottom:12px}
-.card-head h2{margin:0;font-size:15px;letter-spacing:.01em}
-.card-head p{margin:4px 0 0;font-size:12.5px;color:var(--dim)}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px}
-.stat{background:var(--brand-soft);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:2px}
-.stat-k{font-size:11.5px;color:var(--dim)}
-.stat-v{font-size:19px;font-weight:650;font-variant-numeric:tabular-nums}
-ol.thread{list-style:none;margin:0;padding:0;counter-reset:step}
-ol.thread li{position:relative;padding:10px 0 12px 34px;border-top:1px solid var(--line)}
-ol.thread li:first-child{border-top:0;padding-top:2px}
-ol.thread li::before{counter-increment:step;content:counter(step);position:absolute;left:0;top:10px;width:22px;height:22px;border-radius:50%;background:var(--brand-soft);color:var(--brand);font-size:11.5px;font-weight:700;display:flex;align-items:center;justify-content:center}
-ol.thread li:first-child::before{top:2px}
-ol.thread p{margin:0;white-space:pre-wrap;word-break:break-word}
-.prose{margin:0;white-space:pre-wrap;word-break:break-word;font-size:14.5px}
-ul.rows{list-style:none;margin:0;padding:0}
-ul.rows li{display:flex;align-items:flex-start;gap:10px;padding:9px 0;border-top:1px solid var(--line);font-size:13.5px}
-ul.rows li:first-child{border-top:0;padding-top:2px}
-ul.rows .grow{flex:1 1 auto;min-width:0;word-break:break-word}
-.timeline .turn{color:var(--brand);font-weight:650;font-variant-numeric:tabular-nums;min-width:34px}
-code{font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--brand-soft);color:var(--ink);padding:1px 6px;border-radius:5px}
-code.path{word-break:break-all}
-.count{color:var(--dim);font-variant-numeric:tabular-nums}
-.chip{flex:none;font-size:11.5px;padding:1px 8px;border-radius:999px;background:var(--brand-soft);color:var(--brand);border:1px solid transparent}
-.chip[data-status="completed"]{background:var(--ok-soft);color:var(--ok)}
-.chip[data-status="pending"],.chip[data-status="in_progress"]{background:var(--bad-soft);color:var(--bad)}
-.chip-bad{background:var(--bad-soft);color:var(--bad)}
-.muted{color:var(--dim);font-size:13px;margin:0}
-.meta{color:var(--dim);font-size:11.5px;white-space:nowrap}
-footer{margin-top:26px;padding-top:16px;border-top:1px solid var(--line);color:var(--dim);font-size:11.5px;display:flex;flex-wrap:wrap;gap:6px 16px}
-/* The transcript: one <details> per message, role-coloured on the left edge.
-   Human and assistant rows start open; the scaffolding starts folded. */
-.convo{display:flex;flex-direction:column;gap:8px}
-.msg{border-left:3px solid var(--line);padding-left:12px}
-.msg[data-role="human"]{border-left-color:var(--brand)}
-.msg[data-role="teammate"]{border-left-color:var(--ok)}
-.msg[data-role="notice"],.msg[data-role="context"]{border-left-color:var(--line);opacity:.78}
-.msg[data-role="notice"]:not([open]) .msg-role,.msg[data-role="context"]:not([open]) .msg-role{color:var(--dim)}
-.msg-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px;cursor:pointer;list-style:none;padding:2px 0}
-.msg-head::-webkit-details-marker{display:none}
-.msg-head::before{content:"▸";flex:none;font-size:11px;color:var(--dim);transition:transform .12s ease}
-.msg[open]>.msg-head::before{transform:rotate(90deg)}
-.msg-role{font-size:12px;font-weight:650;letter-spacing:.02em;color:var(--ink)}
-.msg[data-role="human"] .msg-role{color:var(--brand)}
-.msg[data-role="teammate"] .msg-role{color:var(--ok)}
-.msg-meta{font-size:11px;color:var(--dim)}
-/* A folded row still says what it is about — otherwise collapsing hides the fact
-   that there is anything worth opening. */
-.msg-preview{flex:1 1 220px;min-width:0;font-size:11.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.msg[open]>.msg-head .msg-preview{display:none}
-.msg-body{font-size:14px;line-height:1.7;word-break:break-word;padding:4px 0 10px}
-/* Markdown inside a message. Kept quiet: the text is the content, not the chrome. */
-.md>*:first-child{margin-top:0}
-.md>*:last-child{margin-bottom:0}
-.md p{margin:9px 0}
-.md h2,.md h3,.md h4,.md h5,.md h6,.md h7{margin:16px 0 8px;line-height:1.35;letter-spacing:-.005em}
-.md h2{font-size:19px}
-.md h3{font-size:17px}
-.md h4{font-size:15.5px}
-.md h5,.md h6,.md h7{font-size:14.5px}
-.md ul,.md ol{margin:9px 0;padding-left:22px}
-.md li{margin:4px 0}
-.md blockquote{margin:10px 0;padding:2px 0 2px 12px;border-left:3px solid var(--line);color:var(--dim)}
-.md hr{margin:16px 0;border:0;border-top:1px solid var(--line)}
-.md a{color:var(--brand)}
-.md pre{margin:12px 0;padding:10px 12px;border-radius:9px;background:var(--brand-soft);overflow:auto;font-size:12.5px;line-height:1.6}
-.md pre code{background:none;padding:0;font-size:inherit}
-.md .tw{margin:12px 0;overflow-x:auto}
-.md table{border-collapse:collapse;width:100%;font-size:13px}
-.md th,.md td{border:1px solid var(--line);padding:6px 9px;text-align:left;vertical-align:top}
-.md th{background:var(--brand-soft);font-weight:650}
-.mermaid-block{margin:14px 0;border:1px solid var(--line);border-radius:10px;background:var(--panel);overflow:hidden}
-.mermaid-toolbar{display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:var(--brand-soft);border-bottom:1px solid var(--line);font-size:11.5px}
-.mermaid-tag{font-weight:650;color:var(--brand);letter-spacing:.02em;text-transform:uppercase}
-.mermaid-actions{display:flex;align-items:center;gap:8px}
-.mermaid-btn{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:2px 10px;font-size:11.5px;cursor:pointer;line-height:1.5;transition:all .15s ease}
-.mermaid-btn:hover{background:var(--brand-soft);border-color:var(--brand);color:var(--brand)}
-.mermaid-chart{padding:16px;overflow-x:auto;display:flex;justify-content:center;align-items:center;min-height:80px;background:var(--panel)}
-.mermaid-chart svg{max-width:100%;height:auto;display:block;margin:0 auto}
-.mermaid-block pre.mermaid-code{margin:0;border-radius:0;background:var(--brand-soft)}
-.mermaid-error{padding:8px 12px;margin:8px 12px;font-size:12px;color:var(--bad);background:var(--bad-soft);border-radius:6px;border:1px solid var(--bad)}
-.mermaid-modal{position:fixed;inset:0;z-index:9999;display:none;align-items:center;justify-content:center;padding:12px;background:rgba(0,0,0,0.68);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-sizing:border-box}
-.mermaid-modal.active{display:flex}
-.mermaid-modal-container{position:relative;width:96vw;height:94vh;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:0 24px 60px rgba(0,0,0,0.4);display:flex;flex-direction:column;overflow:hidden}
-.mermaid-modal-toolbar{position:absolute;top:14px;left:50%;transform:translateX(-50%);z-index:20;display:flex;align-items:center;gap:4px;background:var(--panel);border:1px solid var(--line);border-radius:24px;padding:4px 8px;box-shadow:0 4px 18px rgba(0,0,0,0.18);user-select:none}
-.mermaid-modal-btn{background:transparent;border:1px solid transparent;color:var(--ink);border-radius:16px;padding:3px 9px;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;line-height:1.4;transition:all .15s ease}
-.mermaid-modal-btn:hover{background:var(--brand-soft);border-color:var(--brand);color:var(--brand)}
-.mermaid-modal-btn-close{color:var(--dim);font-size:16px;padding:2px 7px}
-.mermaid-modal-btn-close:hover{background:var(--bad-soft);border-color:var(--bad);color:var(--bad)}
-.mermaid-modal-scale{font-size:12px;font-weight:650;font-variant-numeric:tabular-nums;color:var(--dim);min-width:44px;text-align:center;padding:0 4px}
-.mermaid-modal-divider{width:1px;height:14px;background:var(--line);margin:0 2px}
-.mermaid-modal-close{position:absolute;top:12px;right:14px;width:32px;height:32px;border-radius:50%;border:1px solid var(--line);background:var(--panel);color:var(--ink);font-size:20px;line-height:1;display:flex;align-items:center;justify-content:center;cursor:pointer;z-index:20;transition:all .15s ease}
-.mermaid-modal-close:hover{background:var(--bad-soft);color:var(--bad);border-color:var(--bad)}
-.mermaid-modal-body{position:relative;flex:1 1 auto;width:100%;height:100%;overflow:hidden;cursor:grab;user-select:none;display:block;touch-action:none}
-.mermaid-modal-body.panning{cursor:grabbing}
-.mermaid-modal-canvas{position:absolute;top:0;left:0;transform-origin:0 0;will-change:transform}
-.mermaid-modal-body svg{max-width:none !important;max-height:none !important;height:auto;display:block;margin:0;pointer-events:none}
-@media (prefers-color-scheme: dark){
-  .mermaid-modal{background:rgba(0,0,0,0.82)}
-  .mermaid-modal-container{box-shadow:0 24px 60px rgba(0,0,0,0.75)}
-  .mermaid-modal-toolbar{box-shadow:0 4px 20px rgba(0,0,0,0.45)}
-}
-@media print{
-  :root{--bg:#fff;--panel:#fff;--ink:#000;--dim:#444;--line:#ddd}
-  body{background:#fff}
-  .wrap{max-width:none;padding:0}
-  .card{break-inside:avoid;border-radius:0}
-  .msg{break-inside:auto}
-  .mermaid-toolbar{display:none !important}
-  .mermaid-block[data-rendered="true"] .mermaid-code{display:none !important}
-  .mermaid-block[data-rendered="true"] .mermaid-chart{display:block !important;padding:0 !important}
-  .mermaid-block:not([data-rendered="true"]) .mermaid-code{display:block !important}
-  .mermaid-modal{display:none !important}
-}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <header class="hero">
-    <span class="eyebrow">${escapeHtml(labels.docTitle)}</span>
-    <h1>${escapeHtml(title)}</h1>
-    <p class="lead">${escapeHtml(summaryText(analysis, labels))}</p>
-    <div class="meta-row">
-      <span>${escapeHtml(labels.generated)}: ${escapeHtml(stampText(analysis.generatedAt))}</span>
-      <span>${escapeHtml(labels.session)}: <code>${escapeHtml(session.id)}</code></span>
-      ${session.cwd ? `<span>${escapeHtml(session.cwd)}</span>` : ''}
-    </div>
-  </header>
-  ${section('overview', labels.overview, labels.overviewHint, overview)}
-  ${section('thread', labels.prompts, labels.promptsHint, prompts)}
-  ${section('transcript', labels.transcript, labels.transcriptHint, transcript)}
-  ${analysis.conclusion ? section('conclusion', labels.conclusion, labels.conclusionHint, conclusion) : ''}
-  ${analysis.todos.length ? section('todos', labels.todos, labels.todosHint, todos) : ''}
-  ${analysis.tools.length ? section('tools', labels.tools, '', tools) : ''}
-  ${section('files', labels.files, '', files)}
-  ${analysis.timeline.length ? section('timeline', labels.timeline, '', timeline) : ''}
-  ${analysis.errors.length ? section('errors', labels.errors, '', errors) : ''}
-  <footer>
-    <span>${escapeHtml(labels.footer)}</span>
-  </footer>
-</div>
-<div id="mermaid-modal" class="mermaid-modal" style="display:none;" aria-hidden="true">
-  <div class="mermaid-modal-container">
-    <div class="mermaid-modal-toolbar">
-      <button type="button" class="mermaid-modal-btn" data-action="zoom-out" title="${escapeHtml(labels.mermaidZoomOut || (labels === LABELS.en ? 'Zoom out' : '缩小'))}">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-      </button>
-      <span class="mermaid-modal-scale">100%</span>
-      <button type="button" class="mermaid-modal-btn" data-action="zoom-in" title="${escapeHtml(labels.mermaidZoomIn || (labels === LABELS.en ? 'Zoom in' : '放大'))}">
-        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-      </button>
-      <span class="mermaid-modal-divider"></span>
-      <button type="button" class="mermaid-modal-btn" data-action="zoom-actual" title="${escapeHtml(labels.mermaidZoomActual || (labels === LABELS.en ? '1:1 Actual size' : '1:1 原图'))}">1:1</button>
-      <button type="button" class="mermaid-modal-btn" data-action="zoom-reset" title="${escapeHtml(labels.mermaidZoomReset || (labels === LABELS.en ? 'Fit to screen' : '自适应'))}">Fit</button>
-      <span class="mermaid-modal-divider"></span>
-      <button type="button" class="mermaid-modal-btn mermaid-modal-btn-close" data-action="close" title="${escapeHtml(labels.mermaidClose || (labels === LABELS.en ? 'Close' : '关闭'))}">&times;</button>
-    </div>
-    <button type="button" class="mermaid-modal-close" title="${escapeHtml(labels.mermaidClose || (labels === LABELS.en ? 'Close' : '关闭'))}" aria-label="${escapeHtml(labels.mermaidClose || (labels === LABELS.en ? 'Close' : '关闭'))}">&times;</button>
-    <div class="mermaid-modal-body"></div>
-  </div>
-</div>
-${mermaidScript}
-</body>
-</html>`
+<html lang="${payload.lang === 'en' ? 'en' : 'zh-CN'}">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>${escapeHtml(analysis.session.topic || labels.docTitle)} · DSH</title>
+<style>body{margin:0}#share{height:100dvh}</style></head>
+<body><div id="share"></div>
+<script type="application/json" id="share-data">${data}</script>
+<script>${reportScript}
+mountRecap(document.getElementById('share'), JSON.parse(document.getElementById('share-data').textContent))
+</script></body></html>`
 }
 
 // ---------------------------------------------------------------------------
@@ -2267,14 +2122,14 @@ function lanAddresses() {
 
 export function apply(ctx) {
   /**
-   * Resolve the request into the one thing every route needs: a live session and
+   * Resolve the request into the one thing every route needs: an analysis and
    * the labels for the reader's language. Returns undefined after answering an
    * error, so each handler stays a flat sequence of checks.
    *
    * `fail` is the route's own error responder: the JSON route answers JSON, the
    * page route answers HTML, because a person opens that one in a browser.
    */
-  const resolve = (request, response, params, fail = (status, message) => {
+  const resolve = async (response, params, fail = (status, message) => {
     sendJson(response, status, { ok: false, error: message })
   }) => {
     const sessionId = (params.get('sessionId') ?? '').trim()
@@ -2283,43 +2138,41 @@ export function apply(ctx) {
       fail(400, 'sessionId is required')
       return undefined
     }
-    const session = lookupSession(ctx, sessionId)
-    if (!session) {
-      fail(
-        404,
-        `session ${sessionId} is not loaded in this Harness process; open it once and retry`,
-      )
+    try {
+      const session = lookupSession(ctx, sessionId)
+      if (session) return { analysis: analyze(session), labels }
+      const query = ctx.get('sessionQuery')
+      if (typeof query?.inspectSession !== 'function') {
+        fail(404, labels.sessionNotLoaded)
+        return undefined
+      }
+      // The Host releases a prepared session as soon as the callback returns.
+      // Only the detached analysis may leave the read-only inspection.
+      const analysis = await query.inspectSession(sessionId, analyze)
+      return { analysis, labels }
+    } catch (error) {
+      if (error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') fail(404, labels.sessionNotFound)
+      else fail(500, labels.sessionReadFailed)
       return undefined
     }
-    return { session, labels }
   }
 
   const wantsDownload = (params) =>
     ['1', 'true', 'yes'].includes(String(params.get('download') ?? '').toLowerCase())
 
-  const analysisRoute = (request, response) => {
+  const analysisRoute = async (request, response) => {
     if (request.method !== 'GET') {
       response.writeHead(405, { allow: 'GET' })
       response.end()
       return
     }
     const params = requestUrl(request).searchParams
-    const resolved = resolve(request, response, params)
+    const resolved = await resolve(response, params)
     if (!resolved) return
     let payload
     try {
-      const analysis = analyze(resolved.session)
-      payload = {
-        ok: true,
-        labels: resolved.labels.docTitle,
-        summary: summaryText(analysis, resolved.labels),
-        analysis,
-        markdown: renderMarkdown(analysis, resolved.labels),
-        fileNames: {
-          html: fileNameFor(analysis, resolved.labels, 'html'),
-          md: fileNameFor(analysis, resolved.labels, 'md'),
-        },
-      }
+      const { analysis } = resolved
+      payload = reportPayload(analysis, resolved.labels)
     } catch (error) {
       // Everything the handler renders stays inside the guard: a throw after it
       // would escape into the HTTP stack and leave the request unanswered.
@@ -2341,7 +2194,7 @@ export function apply(ctx) {
     )
   }
 
-  const pageRoute = (request, response) => {
+  const pageRoute = async (request, response) => {
     if (request.method !== 'GET') {
       response.writeHead(405, { allow: 'GET' })
       response.end()
@@ -2349,10 +2202,10 @@ export function apply(ctx) {
     }
     const fail = failAsDocument(response, 'text/html')
     const params = requestUrl(request).searchParams
-    const resolved = resolve(request, response, params, fail)
+    const resolved = await resolve(response, params, fail)
     if (!resolved) return
     try {
-      const analysis = analyze(resolved.session)
+      const { analysis } = resolved
       const body = renderPage(analysis, resolved.labels)
       const name = wantsDownload(params) ? fileNameFor(analysis, resolved.labels, 'html') : undefined
       sendHtml(response, 200, body, name, name ? asciiFileName(name, resolved.labels) : undefined)
@@ -2361,7 +2214,7 @@ export function apply(ctx) {
     }
   }
 
-  const markdownRoute = (request, response) => {
+  const markdownRoute = async (request, response) => {
     if (request.method !== 'GET') {
       response.writeHead(405, { allow: 'GET' })
       response.end()
@@ -2369,10 +2222,10 @@ export function apply(ctx) {
     }
     const fail = failAsDocument(response, 'text/plain')
     const params = requestUrl(request).searchParams
-    const resolved = resolve(request, response, params, fail)
+    const resolved = await resolve(response, params, fail)
     if (!resolved) return
     try {
-      const analysis = analyze(resolved.session)
+      const { analysis } = resolved
       const body = renderMarkdown(analysis, resolved.labels)
       const name = wantsDownload(params) ? fileNameFor(analysis, resolved.labels, 'md') : undefined
       sendDocument(
@@ -2524,7 +2377,7 @@ export function apply(ctx) {
     const params = new URLSearchParams()
     if (body?.sessionId) params.set('sessionId', String(body.sessionId))
     if (body?.lang) params.set('lang', String(body.lang))
-    const resolved = resolve(request, response, params)
+    const resolved = await resolve(response, params)
     if (!resolved) return
     if (shares.size >= LAN_MAX_SHARES) {
       sendJson(response, 429, { ok: false, error: `at most ${LAN_MAX_SHARES} links at a time; stop one first` })
@@ -2538,7 +2391,7 @@ export function apply(ctx) {
     let fileName
     let asciiName
     try {
-      const analysis = analyze(resolved.session)
+      const { analysis } = resolved
       html = renderPage(analysis, resolved.labels)
       fileName = fileNameFor(analysis, resolved.labels, 'html')
       asciiName = asciiFileName(fileName, resolved.labels)
@@ -2566,7 +2419,7 @@ export function apply(ctx) {
       asciiFileName: asciiName,
       expiresAt,
       timer,
-      sessionId: String(resolved.session.id ?? ''),
+      sessionId: resolved.analysis.session.id,
     })
 
     const addresses = lanAddresses()

@@ -135,17 +135,31 @@ test/capabilities.test.js  会话读取、调用统计、脱敏与导出测试
 
 仓库：https://github.com/991206772-debug/dsh-share
 
-桌面版可在插件管理中使用仓库地址安装。命令行版在自己的 Profile 中安装。
+### DSH 桌面版（Windows）
+
+1. 在左侧栏打开 **「插件」**，点击 **「添加插件」**；
+2. 输入 `github:991206772-debug/dsh-share`，点击 **「安装」**（内网或无直连环境也可从 [GitHub Releases](https://github.com/991206772-debug/dsh-share/releases) 下载对应版本的 `.tgz` 安装包，填入本地文件完整路径离线安装）；
+3. 安装完成后点击 **「立即启用」**（如提示重启，重启一次即可）；
+4. 打开任意会话，在顶部头部栏点击 **「分享会话」** 即可进入复盘视图。
+
+> **升级方法**：在「插件 → 已安装」中卸载旧版，再用同一仓库地址或新版 `.tgz` 安装即可。插件不存额外本地状态，升级无数据迁移成本。
+
+### DSH Web 版命令行
 
 ~~~powershell
 dsh plugin --profile web add github:991206772-debug/dsh-share
 ~~~
 
-在仓库根目录运行以下命令，可以检查语法并使用模拟会话进行测试，无需重启 DSH。
+安装完成后重启 `dsh web`，在会话头部打开 **「分享会话」** 即可。
+
+### 本地检查与打包
+
+在仓库根目录运行以下命令，可以检查语法、使用模拟会话运行回归测试并生成本地 `.tgz` 安装包，无需重启 DSH：
 
 ~~~powershell
 npm run check
-node --test test/capabilities.test.js
+npm test
+npm pack
 ~~~
 
 ## 许可证

@@ -1,0 +1,56 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Share view composer regression</title>
+<section data-conversation-scroll>
+  <div data-slot="conversation.session">
+    <div><div data-slot="conversation.view"><div data-slot-item></div></div></div>
+  </div>
+  <div data-composer-seat>
+    <div data-slot="conversation.composer">
+      <div data-chain-overlay-fallback="conversation.composer" style="display:contents">
+        <div data-slot="conversation.input.dock">4 tasks</div>
+        <textarea>draft</textarea>
+      </div>
+      <button data-approval-key>Approve</button>
+    </div>
+  </div>
+</section>
+<output>Pending</output>
+<script>
+  // Capture the real desktop slot's stylesheet without starting a DSH session.
+  let renderView
+  window.__ModuleLoader__ = { load({ factory }) {
+    const react = { createElement: (type, props, ...children) => ({ type, props, children }) }
+    factory(() => react).apply({
+      effect: fn => fn(),
+      locale: { register() {}, bind: () => key => key },
+      slots: { inject: (_, fn) => fn(), register: (_, render) => { renderView = render } },
+    })
+  } }
+</script>
+<script src="../client.js"></script>
+<script>
+  const report = document.querySelector('output')
+  const pane = document.querySelector('section')
+  const other = pane.cloneNode(true)
+  pane.after(other)
+  const draft = pane.querySelector('textarea')
+  const visible = el => el.getClientRects().length > 0
+  function check(ok, message) {
+    if (!ok) throw new Error(report.textContent = 'FAIL ' + message)
+  }
+  const rule = renderView({}).children.find(el => el.type === 'style')
+  const style = document.createElement('style')
+  for (const [key, value] of Object.entries(rule.props)) style.setAttribute(key, value)
+  style.textContent = rule.children.join('')
+  for (const slot of ['[data-slot-item]', '[data-slot="conversation.view"]']) {
+    pane.querySelector(slot).append(style)
+    check(!visible(draft), 'composer remains visible in ' + slot)
+    check(!visible(pane.querySelector('[data-slot="conversation.input.dock"]')), 'task dock visible')
+    check(visible(pane.querySelector('[data-approval-key]')), 'approval hidden')
+    check(visible(other.querySelector('textarea')), 'other conversation hidden')
+    style.remove()
+    check(visible(draft) && draft.value === 'draft', 'draft not restored')
+  }
+  report.textContent = 'PASS'
+</script>

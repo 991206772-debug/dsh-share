@@ -2100,7 +2100,8 @@ window.__ModuleLoader__.load({
     // DSH keeps the chat editor mounted beside the active view. Hide only
     // its fallback, so approvals and questions can still occupy that seat.
     const sessionOutlet = '[data-conversation-scroll] > [data-slot="conversation.session"]'
-    const shareView = '[data-slot="conversation.view"] > [data-dsh-share-layout]'
+    // DSH list slots wrap the active view in a display:contents data-slot-item.
+    const shareView = '[data-slot="conversation.view"] [data-dsh-share-layout]'
     const shareLayout = `
       ${sessionOutlet} > :has(> ${shareView}) {
         flex: 1 1 0;
